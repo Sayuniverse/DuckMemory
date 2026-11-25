@@ -1,0 +1,642 @@
+<!-- DuckMemory: SillyTavern 확장 패널 진입 카드 -->
+<div id="duckmemory_extensions_panel" class="duckmemory-ext-panel">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <div class="duckmemory-drawer-title">
+                <i class="fa-solid fa-brain"></i>
+                <b>DuckMemory</b>
+                <span id="dm_drawer_badge" class="dm-badge dm-badge-muted">대기 중</span>
+            </div>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="dm-drawer-body">
+                <p class="dm-helper-text">
+                    1:1 캐릭터 채팅 전용 한↔영 교차 검색 자동 장기기억 확장 프로그램입니다.
+                </p>
+                <div class="dm-drawer-status-grid">
+                    <div class="dm-stat-chip">
+                        <span class="dm-stat-label">저장된 기억</span>
+                        <strong id="dm_drawer_mem_count">0</strong>
+                    </div>
+                    <div class="dm-stat-chip">
+                        <span class="dm-stat-label">미요약 확정</span>
+                        <strong id="dm_drawer_unsummarized">0 / 10</strong>
+                    </div>
+                    <div class="dm-stat-chip">
+                        <span class="dm-stat-label">실패 큐</span>
+                        <strong id="dm_drawer_failed_count">0</strong>
+                    </div>
+                </div>
+                <label class="dm-inline-checkbox">
+                    <input id="dm_drawer_enabled" type="checkbox" checked />
+                    <span>DuckMemory 자동 기억 수집 및 RAG 주입 활성화</span>
+                </label>
+                <label class="dm-inline-checkbox">
+                    <input id="dm_drawer_duckboard_enabled" type="checkbox" checked />
+                    <span>DuckBoard 커뮤니티 기능 활성화 (요술봉 메뉴 표시)</span>
+                </label>
+                <label class="dm-inline-checkbox">
+                    <input id="dm_drawer_use_world_info" type="checkbox" checked />
+                    <span>World Info(로어북) 세계관 정보 반영 (DuckMemory · DuckBoard)</span>
+                </label>
+                <div class="dm-drawer-actions">
+                    <button id="dm_open_modal_btn" type="button" class="menu_button dm-btn-primary">
+                        <i class="fa-solid fa-up-right-from-square"></i> DuckMemory 메인 창 열기
+                    </button>
+                    <button id="dm_open_settings_tab_btn" type="button" class="menu_button">
+                        <i class="fa-solid fa-gear"></i> 설정 바로가기
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- DuckMemory: 2화면 메인 모달 ([요약된 기억] / [설정]) -->
+<div id="duckmemory_modal_backdrop" class="dm-modal-backdrop dm-hidden" role="dialog" aria-modal="true" aria-labelledby="dm_modal_title">
+    <div class="dm-modal-window">
+        <!-- 모달 헤더 -->
+        <div class="dm-modal-header">
+            <div class="dm-modal-title-wrap">
+                <i class="fa-solid fa-brain dm-brand-icon"></i>
+                <div>
+                    <h2 id="dm_modal_title">DuckMemory</h2>
+                    <span id="dm_modal_subtitle" class="dm-modal-subtitle">1:1 캐릭터 채팅 한↔영 장기기억 관리</span>
+                </div>
+            </div>
+            <div class="dm-modal-header-right">
+                <span id="dm_queue_indicator" class="dm-badge dm-badge-muted">대기 중</span>
+                <button id="dm_modal_close_btn" type="button" class="menu_button dm-icon-btn" title="창 닫기" aria-label="창 닫기">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+        </div>
+
+        <!-- 6개 독립 탭 네비게이션 -->
+        <div class="dm-tab-bar" role="tablist">
+            <button id="dm_tab_btn_memory" type="button" class="dm-tab-btn active" role="tab" aria-selected="true" data-tab="memory">
+                <i class="fa-solid fa-layer-group"></i> 요약된 기억
+                <span id="dm_tab_mem_badge" class="dm-tab-count">0</span>
+            </button>
+            <button id="dm_tab_btn_ducky" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="ducky">
+                <span>🐤</span> 감정기억 (Ducky)
+                <span id="dm_tab_ducky_badge" class="dm-tab-count">0</span>
+            </button>
+            <button id="dm_tab_btn_state" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="state">
+                <i class="fa-solid fa-clipboard-list"></i> 현재 상태 시트
+            </button>
+            <button id="dm_tab_btn_manual" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="manual">
+                <i class="fa-solid fa-screwdriver-wrench"></i> 수동 요약
+                <span id="dm_tab_gap_badge" class="dm-tab-count dm-hidden">0</span>
+            </button>
+            <button id="dm_tab_btn_injected" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="injected">
+                <i class="fa-solid fa-satellite-dish"></i> 주입 기억
+            </button>
+            <button id="dm_tab_btn_settings" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="settings">
+                <i class="fa-solid fa-sliders"></i> 설정
+            </button>
+        </div>
+
+        <!-- 모달 본문 -->
+        <div class="dm-modal-body">
+            <!-- 1:1 채팅 전용 공통 안내 배너 (그룹 채팅 / 채팅 미선택 시 표시) -->
+            <div id="dm_non_1on1_notice" class="dm-alert dm-alert-warn dm-hidden">
+                <i class="fa-solid fa-circle-info"></i>
+                <div>
+                    <strong>1:1 캐릭터 채팅 전용</strong>
+                    <p>DuckMemory는 1:1 캐릭터 채팅방에서만 동작합니다. 캐릭터 채팅방에 입장한 뒤 다시 열어 주세요.</p>
+                </div>
+            </div>
+
+            <!-- ==================== [탭 1] 요약된 기억 화면 ==================== -->
+            <section id="dm_view_memory" class="dm-tab-panel active" role="tabpanel">
+                <!-- 임베딩 차원 불일치 경고 배너 -->
+                <div id="dm_dim_mismatch_notice" class="dm-alert dm-alert-warn dm-hidden">
+                    <i class="fa-solid fa-triangle-exclamation"></i>
+                    <div class="dm-alert-flex">
+                        <div>
+                            <strong>임베딩 차원 불일치 또는 미임베딩 기억 감지</strong>
+                            <p id="dm_dim_mismatch_text">현재 설정된 차원과 다른 벡터가 있습니다. 검색 정확도를 위해 재임베딩을 권장합니다.</p>
+                        </div>
+                        <button id="dm_bulk_reembed_btn" type="button" class="menu_button dm-btn-primary">
+                            <i class="fa-solid fa-rotate"></i> 전체 기억 재임베딩
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 요약 안 된 대화 구간 알림 배너 (ex. #11 ~ #20) -->
+                <div id="dm_unsummarized_gaps_notice" class="dm-alert dm-alert-warn dm-hidden">
+                    <i class="fa-solid fa-circle-exclamation"></i>
+                    <div class="dm-alert-flex">
+                        <div>
+                            <strong>요약되지 않은 대화 구간이 있습니다 (자동 재요약 제외됨)</strong>
+                            <div id="dm_unsummarized_gaps_list" class="dm-gaps-chip-list"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="dm_memory_main_content">
+                    <!-- 상단 요약 현황 바 -->
+                    <div class="dm-summary-bar">
+                        <div class="dm-summary-metrics">
+                            <span class="dm-metric">단기 기억: <strong id="dm_metric_episodic">0</strong></span>
+                            <span class="dm-metric">챕터 압축: <strong id="dm_metric_chapters">0</strong></span>
+                            <span class="dm-metric">고정(Pin): <strong id="dm_metric_pinned">0</strong></span>
+                            <span class="dm-metric">미요약 확정: <strong id="dm_metric_unsummarized">0 / 10</strong></span>
+                        </div>
+                        <div class="dm-summary-filters">
+                            <button id="dm_translate_all_btn" type="button" class="menu_button dm-btn-primary" title="번역되지 않은 모든 영문 요약을 한글로 일괄 번역">
+                                🌐 전체 번역
+                            </button>
+                            <button id="dm_toggle_summary_collapse_btn" type="button" class="menu_button" title="모든 기억 카드를 1줄로 접거나 펼치기">
+                                📁 요약 접기
+                            </button>
+                            <button id="dm_toggle_ko_collapse_btn" type="button" class="menu_button" title="모든 카드의 한글 번역을 1줄로 접거나 펼치기">
+                                🔽 번역 접기
+                            </button>
+                            <button id="dm_delete_all_memories_btn" type="button" class="menu_button dm-btn-danger" title="현재 채팅의 모든 요약 기억 및 챕터 일괄 삭제">
+                                🗑️ 전체 삭제
+                            </button>
+                            <input id="dm_memory_search" type="search" class="text_pole dm-search-input" placeholder="기억 본문·키워드 검색..." />
+                            <select id="dm_memory_filter" class="text_pole dm-filter-select">
+                                <option value="all">전체 보기</option>
+                                <option value="episodic">단기 기억만</option>
+                                <option value="chapter">챕터 요약만</option>
+                                <option value="pinned">고정(Pin)만</option>
+                                <option value="stale">원본 변경됨(재요약 권장)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <!-- 기억 카드 목록 (최신순 내림차순) -->
+                    <div id="dm_memory_list" class="dm-memory-list">
+                        <div class="dm-empty-state">아직 요약된 기억이 없습니다.</div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ==================== [탭 2] 🐤 감정기억 (Ducky) 화면 ==================== -->
+            <section id="dm_view_ducky" class="dm-tab-panel" role="tabpanel">
+                <div class="dm-summary-bar">
+                    <div class="dm-summary-metrics">
+                        <span class="dm-metric">활성 감정: <strong id="dm_metric_ducky_active">0</strong></span>
+                        <span class="dm-metric">전체 기록: <strong id="dm_metric_ducky_total">0</strong></span>
+                        <span class="dm-metric">진행 턴: <strong id="dm_metric_ducky_turn">0대화</strong></span>
+                    </div>
+                    <div class="dm-summary-filters">
+                        <button id="dm_ducky_batch_translate_btn" type="button" class="menu_button dm-btn-primary dm-hidden" title="미번역 감정기억을 최대 10개씩 묶어 단 1회 API 호출로 일괄 한글 번역합니다 (UI 표시 전용)">
+                            🌐 미번역 일괄 번역 (0건)
+                        </button>
+                        <label class="dm-inline-checkbox" title="체크 시 만료되어 비활성화된 감정과 해소(✅)된 감정도 함께 표시합니다">
+                            <input id="dm_ducky_include_inactive" type="checkbox" />
+                            <span>비활성·해소 포함 (미체크: 활성만 보기)</span>
+                        </label>
+                        <button id="dm_ducky_char_gear_btn" type="button" class="menu_button" title="추적 캐릭터(trackedChars) 및 말투·성격 앵커(personaAnchor) 관리">
+                            ⚙️ 추적 캐릭터 · 앵커
+                        </button>
+                        <input id="dm_ducky_search" type="search" class="text_pole dm-search-input" placeholder="감정·대사·캐릭터 검색..." />
+                    </div>
+                </div>
+
+                <!-- 추적 캐릭터(trackedChars) 및 말투·성격 앵커(personaAnchor) 편집기 (⚙️ 클릭 시 토글) -->
+                <div id="dm_ducky_char_editor_box" class="dm-sub-block dm-hidden">
+                    <div class="dm-sub-block-header">
+                        <strong><i class="fa-solid fa-user-tag"></i> 추적 캐릭터 &amp; 초경량 말투·성격 앵커 (<code>trackedChars</code> · <code>personaAnchors</code>)</strong>
+                        <div class="dm-inline-row">
+                            <button id="dm_ducky_reextract_anchors_btn" type="button" class="menu_button" title="캐릭터 카드에서 12~15단어 영문 말투·성격 앵커를 다시 추출합니다">
+                                🔄 앵커 재추출
+                            </button>
+                            <button id="dm_ducky_save_anchors_btn" type="button" class="menu_button dm-btn-primary" title="수정한 말투·성격 앵커를 저장하고 프롬프트 상단에 즉시 반영합니다">
+                                💾 앵커 저장
+                            </button>
+                        </div>
+                    </div>
+                    <p class="dm-helper-text">
+                        채팅 초반 1회만 추출·캐싱되며 프롬프트 상단 <code>&lt;persona_anchors&gt;</code>에 주입되어 장기 대화 시 말투·성격 고착화를 방지합니다 (캐릭터별 12~15단어 영문 권장).
+                    </p>
+                    <div id="dm_ducky_char_tags_list" class="dm-ducky-anchor-list"></div>
+                    <div class="dm-inline-row">
+                        <input id="dm_ducky_add_char_input" type="text" class="text_pole dm-search-input" placeholder="추가할 캐릭터 이름 입력..." />
+                        <button id="dm_ducky_add_char_btn" type="button" class="menu_button dm-btn-primary">➕ 캐릭터 추가</button>
+                    </div>
+                </div>
+
+                <!-- 다중 캐릭터 필터 탭 (trackedChars가 2명 이상일 때만 자동 노출, 1명일 때는 자동 숨김) -->
+                <div id="dm_ducky_char_tabs" class="dm-ducky-char-tabs dm-hidden"></div>
+
+                <!-- 7개 고정 감정 카테고리 7색 이모지 필터 -->
+                <div id="dm_ducky_cat_filters" class="dm-ducky-cat-bar"></div>
+
+                <!-- 감정기억 카드 목록 (최신순 내림차순) -->
+                <div id="dm_ducky_list" class="dm-memory-list">
+                    <div class="dm-empty-state">표시할 감정기억이 없습니다. 대화가 요약될 때 캐릭터 시점의 감정과 실제 대사가 추가 API 호출 없이(1-Call) 함께 기록됩니다.</div>
+                </div>
+            </section>
+
+            <!-- ==================== [탭 3] 현재 상태 시트 화면 ==================== -->
+            <section id="dm_view_state" class="dm-tab-panel" role="tabpanel">
+                <div class="dm-settings-card">
+                    <div class="dm-sub-block-header">
+                        <h3 class="dm-section-title"><i class="fa-solid fa-clipboard-list"></i> 현재 상태 시트 (State Sheet)</h3>
+                        <span id="dm_state_updated_at" class="dm-muted-small">미기록</span>
+                    </div>
+                    <p class="dm-helper-text">
+                        캐릭터와 사용자의 <strong>현재 의상·소지품</strong>을 구분하여 관리하며, 다음 대화 프롬프트 상단에 즉시 반영됩니다. 소지품은 <code>+</code>/<code>-</code> 표기 없이 현재 보유 중인 항목만 쉼표(<code>,</code>)로 나열되며, <strong>항목에서 제거하고 저장하면 영구 삭제 처리되어 다음 대화나 자동 요약에서 다시 되살아나지 않습니다.</strong>
+                    </p>
+                    <div class="dm-form-grid">
+                        <label class="dm-field">
+                            <span>현재 위치 (Location)</span>
+                            <input id="dm_state_location" type="text" class="text_pole" placeholder="예: Harbor Cafe" />
+                        </label>
+                        <label class="dm-field">
+                            <span>현재 시간 (Time)</span>
+                            <input id="dm_state_time" type="text" class="text_pole" placeholder="예: Rainy Friday evening" />
+                        </label>
+                        <label class="dm-field">
+                            <span>캐릭터 현재 의상 (Character Outfit)</span>
+                            <input id="dm_state_char_outfit" type="text" class="text_pole" placeholder="예: Black tailored suit, unbuttoned white shirt" />
+                        </label>
+                        <label class="dm-field">
+                            <span>사용자 현재 의상 (User Outfit)</span>
+                            <input id="dm_state_user_outfit" type="text" class="text_pole" placeholder="예: Beige trench coat, school uniform" />
+                        </label>
+                        <label class="dm-field">
+                            <span>캐릭터 소지품 (Character Inventory — 삭제 시 완전 제거)</span>
+                            <input id="dm_state_char_inventory" type="text" class="text_pole" placeholder="예: Silver pocket watch, car keys (쉼표 구분)" />
+                        </label>
+                        <label class="dm-field">
+                            <span>사용자 소지품 (User Inventory — 삭제 시 완전 제거)</span>
+                            <input id="dm_state_user_inventory" type="text" class="text_pole" placeholder="예: Smartphone, brass key (쉼표 구분)" />
+                        </label>
+                        <label class="dm-field dm-field-full">
+                            <span>관계 상태 (Relationship)</span>
+                            <input id="dm_state_relationship" type="text" class="text_pole" placeholder="예: Cautious allies with growing tension" />
+                        </label>
+                        <label class="dm-field dm-field-full">
+                            <span>약속 및 목표 (Goals / Promises)</span>
+                            <textarea id="dm_state_goals" class="text_pole" rows="3" placeholder="예: Meet at Old Lighthouse at midnight"></textarea>
+                        </label>
+                    </div>
+                    <div class="dm-row-end">
+                        <button id="dm_save_state_btn" type="button" class="menu_button dm-btn-primary" title="상태 시트 저장 및 다음 대화에 즉시 반영">
+                            💾 상태 시트 저장 (다음 대화 즉시 반영)
+                        </button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ==================== [탭 3] 수동 요약 / 실패 재시도 / 백업 화면 ==================== -->
+            <section id="dm_view_manual" class="dm-tab-panel" role="tabpanel">
+                <!-- 요약 안 된 구간 빠른 확인 및 원클릭 요약 -->
+                <div class="dm-sub-block">
+                    <h4><i class="fa-solid fa-highlighter"></i> 요약되지 않은 구간 현황 (삭제되었거나 건너뛴 구간)</h4>
+                    <p class="dm-helper-text">
+                        사용자가 삭제한 요약 구간은 임의로 자동 재요약되지 않습니다. 아래 구간 버튼을 누르면 해당 구간만 즉시 요약할 수 있습니다.
+                    </p>
+                    <div id="dm_manual_gaps_box" class="dm-gaps-chip-list">
+                        <span class="dm-muted-small">요약이 누락된 과거 구간이 없습니다.</span>
+                    </div>
+                </div>
+
+                <!-- 수동 구간 일괄 요약 -->
+                <div class="dm-sub-block">
+                    <h4><i class="fa-solid fa-wand-magic-sparkles"></i> 기존 채팅 구간 수동 일괄 요약</h4>
+                    <p class="dm-helper-text">
+                        대화 번호(1부터 시작)를 지정하면 설정된 자동 요약 대화 개수 단위로 나누어 순차 요약·임베딩합니다.
+                    </p>
+                    <div class="dm-inline-row">
+                        <label class="dm-inline-label">
+                            시작 #
+                            <input id="dm_manual_start" type="number" class="text_pole dm-num-sm" min="1" value="1" />
+                        </label>
+                        <span>~</span>
+                        <label class="dm-inline-label">
+                            끝 #
+                            <input id="dm_manual_end" type="number" class="text_pole dm-num-sm" min="1" value="10" />
+                        </label>
+                        <button id="dm_manual_fill_unsummarized_btn" type="button" class="menu_button">🪣 미요약구간 자동채우기</button>
+                        <button id="dm_manual_run_btn" type="button" class="menu_button dm-btn-primary">▶️ 일괄요약</button>
+                        <button id="dm_manual_cancel_btn" type="button" class="menu_button dm-btn-danger dm-hidden">⏹️ 중단</button>
+                    </div>
+                    <div id="dm_manual_progress" class="dm-progress-text"></div>
+                </div>
+
+                <!-- 실패 큐 관리 -->
+                <div class="dm-sub-block">
+                    <div class="dm-sub-block-header">
+                        <h4><i class="fa-solid fa-triangle-exclamation"></i> 요약 실패 큐 (<span id="dm_tools_failed_badge">실패 0건</span>)</h4>
+                        <div class="dm-inline-row">
+                            <button id="dm_retry_all_failed_btn" type="button" class="menu_button dm-btn-primary">🔃 전체재요약</button>
+                            <button id="dm_clear_failed_btn" type="button" class="menu_button">🗑️ 전체비우기</button>
+                        </div>
+                    </div>
+                    <div id="dm_failed_queue_list" class="dm-failed-list">
+                        <div class="dm-muted-small">실패한 요약 구간이 없습니다.</div>
+                    </div>
+                </div>
+
+                <!-- 챕터 압축 및 JSON 백업/가져오기 -->
+                <div class="dm-sub-block">
+                    <h4><i class="fa-solid fa-box-archive"></i> 챕터 압축 및 JSON 백업</h4>
+                    <p class="dm-helper-text">
+                        JSON 백업 파일에는 현재 채팅의 기억·챕터·상태 시트만 포함되며, <strong>Gemini API Key는 절대 포함되지 않습니다.</strong>
+                    </p>
+                    <div class="dm-inline-row">
+                        <button id="dm_compress_chapter_btn" type="button" class="menu_button">🗜️ 챕터 압축</button>
+                        <button id="dm_export_json_btn" type="button" class="menu_button">📥 JSON 내보내기</button>
+                        <button id="dm_import_json_btn" type="button" class="menu_button">📤 JSON 가져오기</button>
+                        <input id="dm_import_json_file" type="file" accept=".json,application/json" class="dm-hidden" />
+                    </div>
+                </div>
+            </section>
+
+            <!-- ==================== [탭 4] 주입 기억 (Raw Data & RAG 분석) 화면 ==================== -->
+            <section id="dm_view_injected" class="dm-tab-panel" role="tabpanel">
+                <div class="dm-sub-block">
+                    <div class="dm-sub-block-header">
+                        <h3 class="dm-section-title"><i class="fa-solid fa-satellite-dish"></i> 현재 대화에 주입 중인 기억 Raw Data</h3>
+                        <span id="dm_debug_token_summary" class="dm-muted-small">기록 없음</span>
+                    </div>
+                    <div class="dm-inline-row">
+                        <button id="dm_preview_injection_btn" type="button" class="menu_button dm-btn-primary">
+                            🔄 현재 입력 기준 주입 미리보기
+                        </button>
+                        <button id="dm_copy_raw_json_btn" type="button" class="menu_button">
+                            📋 주입 Raw JSON 복사
+                        </button>
+                    </div>
+                </div>
+                <div id="dm_debugger_body">
+                    <div class="dm-empty-state">아직 실행된 기억 주입 기록이 없습니다. 대화를 진행하거나 [현재 입력 기준 주입 미리보기]를 눌러 확인하세요.</div>
+                </div>
+            </section>
+
+            <!-- ==================== [화면 2] 설정 화면 ==================== -->
+            <section id="dm_view_settings" class="dm-tab-panel" role="tabpanel">
+                <!-- 기본 설정 (최상단 배치) -->
+                <div class="dm-settings-card">
+                    <h3 class="dm-section-title"><i class="fa-solid fa-star"></i> 기본 설정</h3>
+
+                    <div class="dm-setting-row">
+                        <label class="dm-inline-checkbox dm-strong-checkbox">
+                            <input id="dm_set_enabled" type="checkbox" checked />
+                            <span>DuckMemory 전체 활성화 (자동 요약 + RAG 분리 주입)</span>
+                        </label>
+                    </div>
+
+                    <!-- 1. 기억 수집(요약) 연결 프로필 선택 -->
+                    <div class="dm-setting-row">
+                        <label for="dm_set_profile" class="dm-label">기억 수집(요약) 연결 프로필 선택</label>
+                        <div class="dm-input-group">
+                            <select id="dm_set_profile" class="text_pole dm-flex-1">
+                                <option value="">-- SillyTavern 연결 프로필을 선택하세요 --</option>
+                            </select>
+                            <button id="dm_refresh_profiles_btn" type="button" class="menu_button" title="프로필 목록 새로고침">
+                                <i class="fa-solid fa-arrows-rotate"></i> 새로고침
+                            </button>
+                            <button id="dm_test_profile_btn" type="button" class="menu_button">
+                                <i class="fa-solid fa-vial"></i> 연결 테스트
+                            </button>
+                        </div>
+                        <p class="dm-helper-text">
+                            SillyTavern에 저장된 연결 프로필(<code>connectionManager.profiles</code>)을 사용합니다. 메인 채팅 프로필은 변경되지 않으며 요약용 API Key를 별도 저장하지 않습니다.
+                        </p>
+                        <div id="dm_test_profile_result" class="dm-test-result"></div>
+                    </div>
+
+                    <!-- 2. Temperature 강제 덮어쓰기 체크박스 (기본값 체크 ON) -->
+                    <div class="dm-setting-row">
+                        <label class="dm-inline-checkbox">
+                            <input id="dm_set_force_temp" type="checkbox" checked />
+                            <span><strong>Temperature 강제 덮어쓰기 (0.1 고정)</strong> — 요약 시 할루시네이션 차단</span>
+                        </label>
+                        <p class="dm-helper-text">
+                            체크(기본값): 요약 호출 시 <code>temperature: 0.1</code>을 강제 적용합니다. 체크 해제: 선택한 연결 프로필 프리셋의 Temperature 값을 그대로 사용합니다.
+                        </p>
+                    </div>
+
+                    <!-- 2-1. 요약 후 자동 한글 번역 체크박스 -->
+                    <div class="dm-setting-row">
+                        <label class="dm-inline-checkbox">
+                            <input id="dm_set_auto_translate" type="checkbox" />
+                            <span><strong>요약 후 자동 한글 번역 (비동기)</strong> — 영문 요약 저장 직후 한글 번역 자동 생성</span>
+                        </label>
+                        <p class="dm-helper-text">
+                            체크 시 새 요약이 저장될 때마다 백그라운드에서 비동기로 한글 번역을 함께 생성합니다. (RAG 검색·주입에는 영문 원문만 사용됩니다.)
+                        </p>
+                    </div>
+
+                    <!-- 3. 임베딩 API Key 입력란 -->
+                    <div class="dm-setting-row">
+                        <label for="dm_set_gemini_key" class="dm-label">임베딩 API Key (Google AI Studio · <code>gemini-embedding-001</code>)</label>
+                        <div class="dm-input-group">
+                            <input id="dm_set_gemini_key" type="password" class="text_pole dm-flex-1" autocomplete="off" spellcheck="false" placeholder="AIza... 형태의 Google AI Studio API Key 입력" />
+                            <button id="dm_toggle_key_vis_btn" type="button" class="menu_button" title="API Key 표시/숨김">
+                                <i class="fa-solid fa-eye"></i> 표시
+                            </button>
+                            <button id="dm_test_embed_btn" type="button" class="menu_button">
+                                <i class="fa-solid fa-vial"></i> 연결 테스트
+                            </button>
+                        </div>
+                        <p class="dm-helper-text">
+                            이 키는 로컬 설정(<code>extension_settings</code>)에만 보관되며, <code>chat_metadata</code> 및 JSON 백업 파일에는 <strong>절대 포함되지 않습니다.</strong>
+                        </p>
+                        <div id="dm_test_embed_result" class="dm-test-result"></div>
+                    </div>
+
+                    <!-- 4. 임베딩 출력 차원 + 5. 자동 요약 대화 개수 -->
+                    <div class="dm-form-grid">
+                        <div class="dm-setting-row">
+                            <label for="dm_set_embed_dim" class="dm-label">임베딩 출력 차원 (<code>outputDimensionality</code>)</label>
+                            <select id="dm_set_embed_dim" class="text_pole">
+                                <option value="768" selected>768 (기본·권장 · 자동 L2 정규화)</option>
+                                <option value="1536">1536 (고정밀 · 자동 L2 정규화)</option>
+                                <option value="3072">3072 (원본 최대 차원)</option>
+                            </select>
+                            <p class="dm-helper-text">
+                                3072 미만 차원 선택 시 Google 공식 스펙에 따라 수동 L2 정규화가 자동 적용됩니다.
+                            </p>
+                        </div>
+
+                        <div class="dm-setting-row">
+                            <label for="dm_set_summary_interval" class="dm-label">자동 요약 대화 개수 (메시지 수)</label>
+                            <input id="dm_set_summary_interval" type="number" class="text_pole" min="2" max="30" step="1" value="10" />
+                            <p class="dm-helper-text">
+                                기본값 <strong>10</strong> (허용 범위: 최소 <strong>2</strong> ~ 최대 <strong>30</strong>). 지연 버퍼를 제외한 확정 대화 기준입니다.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- DuckBoard 전용 세부 설정 (접이식 섹션) -->
+                <details id="dm_duckboard_settings" class="dm-collapsible dm-advanced-card" open>
+                    <summary class="dm-collapsible-header">
+                        <span><i class="fa-solid fa-comments"></i> DuckBoard 커뮤니티 세부 설정</span>
+                        <span class="dm-muted-small">DuckMemory · Ducky 통합 2단계 체이닝</span>
+                    </summary>
+                    <div class="dm-collapsible-body">
+                        <p class="dm-helper-text">
+                            1단계 스토리 요약(<code>Temp 0.1</code>) 직후 판별된 장면 공개 범위(<code>PUBLIC</code> / <code>SEMI_PUBLIC</code> / <code>PRIVATE</code>)와 <strong>Ducky 활성 감정 · 말투 앵커</strong>를 결합하여 백그라운드에서 2단계 커뮤니티 게시글 10개(<code>Temp 0.8</code>)를 생성합니다.
+                        </p>
+                        <div class="dm-setting-row">
+                            <label class="dm-inline-checkbox">
+                                <input id="dm_set_db_enabled" type="checkbox" checked />
+                                <span><strong>DuckBoard 커뮤니티 기능 활성화</strong> (체크 시 요술봉 메뉴에 DuckBoard 노출)</span>
+                            </label>
+                        </div>
+                        <div class="dm-setting-row">
+                            <label class="dm-inline-checkbox">
+                                <input id="dm_set_db_auto_gen" type="checkbox" checked />
+                                <span><strong>자동 요약 완료 시 새 글 10개 자동 생성</strong> (DuckMemory 자동 요약 주기에 자동 연동)</span>
+                            </label>
+                        </div>
+                        <div class="dm-form-grid">
+                            <label class="dm-field">
+                                <span>공개 장면(PUBLIC) 시 참고할 최근 원문 턴 수 (1 ~ 5턴, 기본 3턴)</span>
+                                <input id="dm_set_db_public_turns" type="number" class="text_pole" min="1" max="5" step="1" value="3" />
+                                <small class="dm-helper-text">1턴 = 유저 1메시지 + 캐릭터 1메시지 페어. 비공개(PRIVATE) 장면에서는 사생활 보호를 위해 원문 턴이 자동 제외됩니다.</small>
+                            </label>
+                            <label class="dm-field">
+                                <span>캐릭터 고정닉 등판 확률 (%, 기본 15%)</span>
+                                <input id="dm_set_db_char_rate" type="number" class="text_pole" min="0" max="100" value="15" />
+                                <small class="dm-helper-text">당첨 시 Ducky 활성 감정과 personaAnchor 말투가 반영된 익명 넋두리/시치미 댓글로 등장합니다.</small>
+                            </label>
+                        </div>
+                        <div class="dm-setting-row">
+                            <label class="dm-inline-checkbox">
+                                <input id="dm_set_db_rumor_inject" type="checkbox" />
+                                <span>소문 채팅 자동 역유입 (기본 OFF — 체크 시 인기글/목격담 1줄을 다음 턴에 가볍게 반영)</span>
+                            </label>
+                            <p class="dm-helper-text">
+                                OFF 상태에서도 게시글 상세 화면의 <strong>[📢 이 소문을 채팅에 반영]</strong> 버튼을 눌러 원하는 글만 1회성으로 반영할 수 있습니다.
+                            </p>
+                        </div>
+                    </div>
+                </details>
+
+                <!-- 고급 설정 (접이식 섹션) -->
+                <details id="dm_advanced_settings" class="dm-collapsible dm-advanced-card">
+                    <summary class="dm-collapsible-header">
+                        <span><i class="fa-solid fa-wrench"></i> 고급 설정 (트리거 · 검색 가중치 · 토큰 상한 · 분리 주입)</span>
+                        <span class="dm-muted-small">클릭하여 펼치기</span>
+                    </summary>
+                    <div class="dm-collapsible-body">
+                        <div class="dm-form-grid">
+                            <label class="dm-field">
+                                <span>지연 버퍼 (Delay Buffer, 기본 3개)</span>
+                                <input id="dm_set_delay_buffer" type="number" class="text_pole" min="0" max="15" value="3" />
+                                <small class="dm-helper-text">스와이프·수정 가능성이 있는 최근 N개 메시지는 요약을 보류합니다.</small>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>미요약 토큰 보조 트리거 (0=비활성화)</span>
+                                <input id="dm_set_token_trigger" type="number" class="text_pole" min="0" max="32000" step="100" value="2500" />
+                                <small class="dm-helper-text">대화 개수가 N개 미만이어도 미요약 토큰이 기준을 넘으면 자동 요약합니다.</small>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>주입 토큰 상한선 (Token Budget Cap, 최대 10,000)</span>
+                                <input id="dm_set_token_cap" type="number" class="text_pole" min="100" max="10000" step="100" value="10000" />
+                                <small class="dm-helper-text">상단 상태 시트+Pin 및 하단 최신/검색 기억 전체의 최대 토큰 상한선입니다.</small>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>최신 요약 우선 주입 개수 (기본 2개)</span>
+                                <input id="dm_set_recent_count" type="number" class="text_pole" min="0" max="10" value="2" />
+                                <small class="dm-helper-text">직전 문맥 유지를 위해 최근 N개 요약은 우선 포함하고, 그보다 오래된 기억은 임베딩 검색으로 주입합니다.</small>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>계층적 챕터 압축 주기 (0=비활성화, 기본 10)</span>
+                                <input id="dm_set_chapter_interval" type="number" class="text_pole" min="0" max="50" value="10" />
+                                <small class="dm-helper-text">미압축 단기 기억이 N개 누적되면 중기 챕터(Arc) 요약으로 자동 압축합니다.</small>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>하이브리드 검색 가중치 — 벡터: <strong id="dm_vec_weight_val">0.72</strong> / 키워드: <strong id="dm_kw_weight_val">0.28</strong></span>
+                                <input id="dm_set_vec_weight" type="range" min="0" max="1" step="0.02" value="0.72" />
+                                <small class="dm-helper-text">한↔영 임베딩 코사인 유사도와 한/영 키워드 매칭의 결합 비율입니다.</small>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>최소 검색 점수 임계값 (0.00 ~ 0.95)</span>
+                                <input id="dm_set_min_score" type="number" class="text_pole" min="0" max="0.95" step="0.02" value="0.22" />
+                                <small class="dm-helper-text">이 점수 미만인 무관한 기억은 주입에서 제외합니다.</small>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>오래된 기억 검색 최대 개수 (Top-K)</span>
+                                <input id="dm_set_topk" type="number" class="text_pole" min="1" max="50" value="15" />
+                            </label>
+
+                            <label class="dm-field">
+                                <span>요약 LLM 최대 출력 토큰 (summaryMaxTokens, 최대 10,000)</span>
+                                <input id="dm_set_summary_max_tokens" type="number" class="text_pole" min="250" max="10000" step="100" value="10000" />
+                            </label>
+                        </div>
+
+                        <div class="dm-setting-row">
+                            <label class="dm-inline-checkbox">
+                                <input id="dm_set_query_rewrite" type="checkbox" />
+                                <span>한글 쿼리 경량 영문 재작성 활성화 (선택 옵션 — 추가 LLM 호출 1회 발생)</span>
+                            </label>
+                        </div>
+
+                        <hr class="dm-divider" />
+                        <h4><i class="fa-solid fa-layer-group"></i> 프롬프트 분리 주입 커스터마이징 (Prompt Caching 보호)</h4>
+                        <div class="dm-form-grid">
+                            <label class="dm-field">
+                                <span>상단 정적 블록 위치 (상태 시트 + Pin)</span>
+                                <select id="dm_set_static_pos" class="text_pole">
+                                    <option value="BEFORE_PROMPT">프롬프트 최상단 (BEFORE_PROMPT · 캐시 권장)</option>
+                                    <option value="IN_PROMPT">메인 프롬프트 영역 (IN_PROMPT)</option>
+                                </select>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>상단 정적 블록 역할 (Role)</span>
+                                <select id="dm_set_static_role" class="text_pole">
+                                    <option value="SYSTEM">SYSTEM</option>
+                                    <option value="USER">USER</option>
+                                    <option value="ASSISTANT">ASSISTANT</option>
+                                </select>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>상단 정적 블록 래핑 태그</span>
+                                <input id="dm_set_static_tag" type="text" class="text_pole" value="memory_state" />
+                            </label>
+
+                            <label class="dm-field">
+                                <span>하단 동적 기억 주입 Depth (기본 3)</span>
+                                <input id="dm_set_dynamic_depth" type="number" class="text_pole" min="0" max="20" value="3" />
+                            </label>
+
+                            <label class="dm-field">
+                                <span>하단 동적 기억 역할 (Role)</span>
+                                <select id="dm_set_dynamic_role" class="text_pole">
+                                    <option value="SYSTEM">SYSTEM</option>
+                                    <option value="USER">USER</option>
+                                    <option value="ASSISTANT">ASSISTANT</option>
+                                </select>
+                            </label>
+
+                            <label class="dm-field">
+                                <span>하단 동적 기억 래핑 태그</span>
+                                <input id="dm_set_dynamic_tag" type="text" class="text_pole" value="recalled_memories" />
+                            </label>
+                        </div>
+
+                        <div class="dm-setting-row">
+                            <label class="dm-inline-checkbox">
+                                <input id="dm_set_scan_wi" type="checkbox" />
+                                <span>주입된 기억 텍스트에 World Info(로어북) 키워드 스캔 허용</span>
+                            </label>
+                        </div>
+                    </div>
+                </details>
+            </section>
+        </div>
+    </div>
+</div>

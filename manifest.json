@@ -1,0 +1,13 @@
+{
+    "display_name": "DuckMemory",
+    "loading_order": 50,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "DuckMemory Team",
+    "version": "1.0.0",
+    "homePage": "https://github.com/duckmemory/DuckMemory",
+    "auto_update": false,
+    "generate_interceptor": "duckMemoryGenerateInterceptor"
+}
