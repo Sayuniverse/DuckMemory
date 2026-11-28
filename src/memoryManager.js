@@ -1,12 +1,17 @@
 /**
  * DuckMemory 채팅별 기억 저장소 관리 (`chat_metadata`)
- * - 채팅 분기(Checkpoint / Branch) 시 기억 데이터 자동 분기 지원
- * - 기억 CRUD, Pin/Mute 토글, 수정 시 자동 재임베딩, 상태 시트 관리, 실패 큐 관리
+ * - 채팅 분기(Checkpoint / Branch) 시 기억·세계관 수첩(DuckLore)·감정기억(Ducky)·커뮤니티(DuckBoard) 자동 분기 지원
+ * - 기억 CRUD, Pin/Mute 토글, 수정 시 자동 재임베딩, 실패 큐 관리
  * - MESSAGE_DELETED / MESSAGE_SWIPED / MESSAGE_EDITED 동기화
- * - JSON 백업 내보내기/가져오기 (Gemini API Key 및 자격증명 원천 제외 보장)
+ * - JSON 백업 내보내기/가져오기 (Gemini API Key 및 자격증명 원천 제외 보장, 구버전 state 데이터 하위 호환 유지)
  */
 
 import { GEMINI_EMBEDDING_MODEL, METADATA_KEY, SCHEMA_VERSION } from './constants.js';
+import {
+    createEmptyDuckLore,
+    normalizeDuckLoreStore,
+    syncDuckLoreOnMessageDeleted,
+} from './duckLoreManager.js';
 import { embedDocument } from './embedder.js';
 import {
     getChatMetadata,
@@ -35,62 +40,6 @@ export function normalizeSceneVisibility(raw) {
     if (val === 'PRIVATE') return 'PRIVATE';
     if (val === 'SEMI_PUBLIC' || val === 'SEMIPUBLIC') return 'SEMI_PUBLIC';
     return 'PUBLIC';
-}
-
-/**
- * 소지품 문자열/배열에서 앞의 +/- 기호를 제거하고, '-'로 시작하던(삭제/소모된) 항목은 아예 목록에서 제외
- * @param {string | string[]} rawInv
- * @param {string[]} [manuallyRemoved=[]]
- * @returns {string}
- */
-export function cleanInventoryString(rawInv, manuallyRemoved = []) {
-    const removedSet = new Set(
-        (Array.isArray(manuallyRemoved) ? manuallyRemoved : [])
-            .map((s) => String(s || '').trim().toLowerCase())
-            .filter(Boolean),
-    );
-    const items = Array.isArray(rawInv)
-        ? rawInv
-        : String(rawInv || '')
-              .split(/,\s*/)
-              .filter(Boolean);
-
-    const activeMap = new Map();
-    for (const rawItem of items) {
-        const trimmed = stripParentheticalKorean(String(rawItem || '').trim());
-        if (!trimmed || /^(null|none|n\/a|unchanged)$/i.test(trimmed)) continue;
-        // '-'로 시작하는 항목은 삭제된 소지품이므로 목록에서 아예 제거
-        if (trimmed.startsWith('-')) {
-            const targetKey = trimmed.replace(/^[-+\s]+/, '').trim().toLowerCase();
-            if (targetKey) activeMap.delete(targetKey);
-            continue;
-        }
-        const cleanItem = trimmed.replace(/^[+\s]+/, '').trim();
-        if (!cleanItem) continue;
-        const lowerKey = cleanItem.toLowerCase();
-        if (removedSet.has(lowerKey)) continue;
-        activeMap.set(lowerKey, cleanItem);
-    }
-    return Array.from(activeMap.values()).join(', ');
-}
-
-/**
- * 빈 상태 시트 생성 (캐릭터/사용자 의상 및 소지품 분리)
- */
-export function createEmptyStateSheet() {
-    return {
-        location: '',
-        time: '',
-        charOutfit: '',
-        userOutfit: '',
-        charInventory: '',
-        userInventory: '',
-        inventory: '', // 구버전 호환 미러
-        manuallyRemovedItems: [],
-        relationship: '',
-        goalsPromises: '',
-        updatedAt: 0,
-    };
 }
 
 /**
@@ -128,7 +77,7 @@ export function createEmptyStore() {
         trackedCharsInitialized: false,
         personaAnchors: {},
         personaAnchorsInitialized: false,
-        stateSheet: createEmptyStateSheet(),
+        duckLore: createEmptyDuckLore(),
         failedQueue: [],
         lastInjectionDebug: null,
         duckBoard: createEmptyDuckBoard(),
@@ -137,7 +86,7 @@ export function createEmptyStore() {
 
 /**
  * 현재 채팅의 DuckMemory 스토어 안전 조회 및 스키마 보정
- * (chatMetadata 참조를 장기 보관하지 않고 매번 getChatMetadata()에서 최신 참조 조회)
+ * - 기존 채팅방에 duckLore가 없어도 빈 구조로 안전 초기화하며, 구버전 state/stateSheet 필드는 삭제하지 않고 무시하여 백업 하위 호환 유지
  * @returns {ReturnType<typeof createEmptyStore> | null}
  */
 export function getChatStore() {
@@ -158,7 +107,6 @@ export function getChatStore() {
     if (!Array.isArray(store.ducky)) {
         store.ducky = [];
     } else {
-        // 기존 채팅 데이터 하위 호환성 보장: summary_ko 등 신규 필드 안전 초기화
         for (const emo of store.ducky) {
             if (!emo || typeof emo !== 'object') continue;
             if (typeof emo.summary_ko !== 'string') emo.summary_ko = '';
@@ -178,33 +126,11 @@ export function getChatStore() {
     if (typeof store.personaAnchorsInitialized !== 'boolean') {
         store.personaAnchorsInitialized = Object.keys(store.personaAnchors).length > 0;
     }
-    if (!store.stateSheet || typeof store.stateSheet !== 'object') {
-        store.stateSheet = createEmptyStateSheet();
-    } else {
-        const rawSS = store.stateSheet;
-        const manuallyRemoved = Array.isArray(rawSS.manuallyRemovedItems) ? rawSS.manuallyRemovedItems : [];
-        // 구버전 단일 inventory 필드가 있고 charInventory가 비어 있으면 자동 마이그레이션
-        const migratedCharInv = rawSS.charInventory || rawSS.inventory || '';
-        const cleanCharInv = cleanInventoryString(migratedCharInv, manuallyRemoved);
-        const cleanUserInv = cleanInventoryString(rawSS.userInventory || '', manuallyRemoved);
-        store.stateSheet = {
-            ...createEmptyStateSheet(),
-            ...rawSS,
-            location: stripParentheticalKorean(rawSS.location || ''),
-            time: stripParentheticalKorean(rawSS.time || ''),
-            charOutfit: stripParentheticalKorean(rawSS.charOutfit || ''),
-            userOutfit: stripParentheticalKorean(rawSS.userOutfit || ''),
-            charInventory: cleanCharInv,
-            userInventory: cleanUserInv,
-            inventory: cleanCharInv,
-            manuallyRemovedItems: manuallyRemoved,
-            relationship: stripParentheticalKorean(rawSS.relationship || ''),
-            goalsPromises: stripParentheticalKorean(rawSS.goalsPromises || ''),
-        };
-    }
 
-    // 비정상적으로 짧게 잘린 기존 챕터(예: 600토큰 제한 시절 30자 미만으로 절단된 챕터) 자동 감지 →
-    // stale 표시 및 원본 단기 기억들의 compressedInto를 해제하여 장기기억 누락 방지
+    // DuckLore(세계관 수첩) 안전 초기화 및 스키마 보정 (기존 state/stateSheet 필드는 건드리지 않고 무시)
+    store.duckLore = normalizeDuckLoreStore(store.duckLore);
+
+    // 비정상적으로 짧게 잘린 기존 챕터 자동 감지 → stale 표시 및 원본 단기 기억 압축 해제
     for (const chap of store.chapters) {
         const cleanChapSum = stripParentheticalKorean(chap.summary || '');
         if (cleanChapSum.length < 30) {
@@ -249,20 +175,20 @@ export function getChatStore() {
         if (maxValidMsgId !== null && lastGeneratedMsgId > maxValidMsgId) {
             lastGeneratedMsgId = maxValidMsgId;
         }
-        store.duckBoard = {
-            ...createEmptyDuckBoard(),
-            ...rawBoard,
-            categories,
-            categoriesInitialized:
-                typeof rawBoard.categoriesInitialized === 'boolean'
-                    ? rawBoard.categoriesInitialized
-                    : categories.length > 0,
-            batchSeq,
-            lastSceneVisibility: normalizeSceneVisibility(rawBoard.lastSceneVisibility),
-            lastGeneratedMsgId,
-            posts,
-            pendingRumors: Array.isArray(rawBoard.pendingRumors) ? rawBoard.pendingRumors : [],
-        };
+        if (typeof rawBoard.galleryName !== 'string') rawBoard.galleryName = '';
+        if (typeof rawBoard.charFixedNick !== 'string') rawBoard.charFixedNick = '';
+        if (typeof rawBoard.userNick !== 'string' || !rawBoard.userNick) rawBoard.userNick = 'ㅇㅇ(118.235)';
+        rawBoard.categories = categories;
+        rawBoard.categoriesInitialized =
+            typeof rawBoard.categoriesInitialized === 'boolean'
+                ? rawBoard.categoriesInitialized
+                : categories.length > 0;
+        rawBoard.batchSeq = batchSeq;
+        rawBoard.lastSceneVisibility = normalizeSceneVisibility(rawBoard.lastSceneVisibility);
+        rawBoard.lastGeneratedMsgId = lastGeneratedMsgId;
+        rawBoard.posts = posts;
+        rawBoard.pendingRumors = Array.isArray(rawBoard.pendingRumors) ? rawBoard.pendingRumors : [];
+        if (typeof rawBoard.updatedAt !== 'number') rawBoard.updatedAt = 0;
     }
     store.chatKey = getCurrentChatKey();
 
@@ -271,7 +197,7 @@ export function getChatStore() {
 
 /**
  * 변경된 chat_metadata 영구 저장
- * @param {string} [expectedChatKey] - 비동기 작업 시 채팅 전환 경합 방지용
+ * @param {string} [expectedChatKey]
  * @returns {Promise<boolean>}
  */
 export async function saveChatStore(expectedChatKey) {
@@ -285,7 +211,6 @@ export async function saveChatStore(expectedChatKey) {
 
 /**
  * 저장된 기억들의 최대 msgRange[1] 및 삭제된 구간을 고려해 lastSummarizedIndex 계산
- * - 사용자가 요약 항목을 삭제했더라도 lastSummarizedIndex가 과거로 되돌아가 임의 재요약되지 않도록 보호
  * @param {ReturnType<typeof createEmptyStore>} store
  * @param {{ allowShrink?: boolean, maxAllowedIndex?: number }} [options]
  */
@@ -310,15 +235,17 @@ export function recalculateLastSummarizedIndex(store, options = {}) {
 }
 
 /**
- * 새 사건 기억 추가 + 상태 시트 반영
+ * 새 사건 기억 추가
  * @param {{
  *   msgRange: [number, number],
- *   anchorHashes?: { startIndex: number, endIndex: number, endHash: string },
+ *   anchorHashes?: { startIndex: number, endIndex: number, startHash?: string, endHash: string },
  *   summary: string,
+ *   summaryKo?: string,
+ *   sceneVisibility?: string,
  *   timeLocation?: string,
  *   keywordsEn?: string[],
  *   keywordsKo?: string[],
- *   stateUpdates?: Record<string, string>,
+ *   ducky?: Record<string, any> | null,
  *   embedding?: number[],
  *   embeddingDim?: number,
  *   embeddingModel?: string,
@@ -373,7 +300,6 @@ export async function addEpisodicMemory(record, expectedChatKey) {
         updatedAt: now,
     };
 
-    // 동일 구간이 이미 있으면 교체, 없으면 추가
     const existingIdx = store.memories.findIndex(
         (m) => m.msgRange?.[0] === memory.msgRange[0] && m.msgRange?.[1] === memory.msgRange[1],
     );
@@ -389,99 +315,6 @@ export async function addEpisodicMemory(record, expectedChatKey) {
         store.memories.sort((a, b) => (a.msgRange?.[0] ?? 0) - (b.msgRange?.[0] ?? 0));
     }
 
-    // 현재 상태 시트 변경 항목만 반영 (null/빈 문자열/'unchanged'이면 기존 유지, 신규/구버전 스키마 모두 지원)
-    if (record.stateUpdates && typeof record.stateUpdates === 'object') {
-        const u = record.stateUpdates;
-        const isMeaningful = (v) =>
-            typeof v === 'string' && v.trim() !== '' && !/^(null|none|n\/a|unchanged)$/i.test(v.trim());
-        let touched = false;
-
-        if (isMeaningful(u.location)) {
-            store.stateSheet.location = stripParentheticalKorean(u.location.trim());
-            touched = true;
-        }
-        if (isMeaningful(u.time)) {
-            store.stateSheet.time = stripParentheticalKorean(u.time.trim());
-            touched = true;
-        }
-
-        // 의상(char_outfit / user_outfit) 업데이트
-        const cOutfit = u.char_outfit ?? u.charOutfit;
-        if (isMeaningful(cOutfit)) {
-            store.stateSheet.charOutfit = stripParentheticalKorean(cOutfit.trim());
-            touched = true;
-        }
-        const uOutfit = u.user_outfit ?? u.userOutfit;
-        if (isMeaningful(uOutfit)) {
-            store.stateSheet.userOutfit = stripParentheticalKorean(uOutfit.trim());
-            touched = true;
-        }
-
-        const manuallyRemoved = Array.isArray(store.stateSheet.manuallyRemovedItems)
-            ? store.stateSheet.manuallyRemovedItems
-            : [];
-
-        // 소지품(char_inventory / user_inventory): +/- 표기 없이 현재 보유 목록 전체 갱신 (삭제된 항목은 아예 제거)
-        const rawCharInv = u.char_inventory ?? u.charInventory;
-        if (Array.isArray(rawCharInv)) {
-            store.stateSheet.charInventory = cleanInventoryString(rawCharInv, manuallyRemoved);
-            store.stateSheet.inventory = store.stateSheet.charInventory;
-            touched = true;
-        } else if (isMeaningful(rawCharInv)) {
-            store.stateSheet.charInventory = cleanInventoryString(rawCharInv, manuallyRemoved);
-            store.stateSheet.inventory = store.stateSheet.charInventory;
-            touched = true;
-        } else if (Array.isArray(u.inventory_changes) && u.inventory_changes.length > 0) {
-            const existing = store.stateSheet.charInventory
-                ? store.stateSheet.charInventory.split(/,\s*/).filter(Boolean)
-                : [];
-            store.stateSheet.charInventory = cleanInventoryString(
-                [...existing, ...u.inventory_changes],
-                manuallyRemoved,
-            );
-            store.stateSheet.inventory = store.stateSheet.charInventory;
-            touched = true;
-        } else if (isMeaningful(u.inventory)) {
-            store.stateSheet.charInventory = cleanInventoryString(u.inventory, manuallyRemoved);
-            store.stateSheet.inventory = store.stateSheet.charInventory;
-            touched = true;
-        }
-
-        const rawUserInv = u.user_inventory ?? u.userInventory;
-        if (Array.isArray(rawUserInv)) {
-            store.stateSheet.userInventory = cleanInventoryString(rawUserInv, manuallyRemoved);
-            touched = true;
-        } else if (isMeaningful(rawUserInv)) {
-            store.stateSheet.userInventory = cleanInventoryString(rawUserInv, manuallyRemoved);
-            touched = true;
-        }
-
-        // relationship_status 또는 구버전 relationship 지원
-        const rel = u.relationship_status ?? u.relationship;
-        if (isMeaningful(rel)) {
-            store.stateSheet.relationship = stripParentheticalKorean(rel.trim());
-            touched = true;
-        }
-
-        // active_goals_or_promises(배열) 또는 구버전 goals_promises(문자열) 지원
-        const goalsArr = Array.isArray(u.active_goals_or_promises)
-            ? u.active_goals_or_promises.map((x) => stripParentheticalKorean(String(x ?? '').trim())).filter(isMeaningful)
-            : [];
-        const gpStr = u.goals_promises ?? u.goalsPromises;
-        if (goalsArr.length > 0) {
-            store.stateSheet.goalsPromises = goalsArr.join('; ');
-            touched = true;
-        } else if (isMeaningful(gpStr)) {
-            store.stateSheet.goalsPromises = stripParentheticalKorean(gpStr.trim());
-            touched = true;
-        }
-
-        if (touched) {
-            store.stateSheet.updatedAt = now;
-        }
-    }
-
-    // 해당 구간의 실패 큐 항목 및 삭제 이력(deletedRanges) 정리
     store.failedQueue = store.failedQueue.filter(
         (f) => !(f.msgRange?.[0] === memory.msgRange[0] && f.msgRange?.[1] === memory.msgRange[1]),
     );
@@ -502,10 +335,6 @@ export async function addEpisodicMemory(record, expectedChatKey) {
 
 /**
  * 기억 항목 수정 + 즉시 자동 재임베딩 (Auto Re-embedding)
- * @param {string} id
- * @param {{ summary: string, timeLocation?: string, keywordsEn?: string[], keywordsKo?: string[] }} patch
- * @param {'episodic'|'chapter'} [kind='episodic']
- * @returns {Promise<{ item: any, reembedded: boolean, embedError?: string }>}
  */
 export async function editMemoryAndReembed(id, patch, kind = 'episodic') {
     const store = getChatStore();
@@ -551,10 +380,6 @@ export async function editMemoryAndReembed(id, patch, kind = 'episodic') {
 
 /**
  * 기억 삭제
- * - 사용자가 삭제한 단기 기억 구간은 deletedRanges에 기록하고 lastSummarizedIndex를 유지하여
- *   자동 요약기가 사용자 의사에 반해 해당 구간을 임의로 다시 요약하지 않도록 보장
- * @param {string} id
- * @param {'episodic'|'chapter'} [kind='episodic']
  */
 export async function deleteMemory(id, kind = 'episodic') {
     const store = getChatStore();
@@ -592,6 +417,50 @@ export async function deleteMemory(id, kind = 'episodic') {
     }
 
     store.memories = store.memories.filter((m) => m.id !== id);
+    if (Array.isArray(target.msgRange)) {
+        const [delStart, delEnd] = [Number(target.msgRange[0]), Number(target.msgRange[1])];
+        if (Array.isArray(store.ducky)) {
+            store.ducky = store.ducky.filter(
+                (emo) => !(Array.isArray(emo?.msgRange) && emo.msgRange[0] === delStart && emo.msgRange[1] === delEnd),
+            );
+            for (const emo of store.ducky) {
+                if (
+                    emo &&
+                    Array.isArray(emo.resolved_by_range) &&
+                    emo.resolved_by_range[0] === delStart &&
+                    emo.resolved_by_range[1] === delEnd
+                ) {
+                    emo.is_resolved = false;
+                    emo.is_active = true;
+                    delete emo.resolved_by_range;
+                }
+            }
+        }
+        if (store.duckLore) {
+            const lore = normalizeDuckLoreStore(store.duckLore);
+            lore.npcs = lore.npcs.filter(
+                (n) => n.is_manual || !(Array.isArray(n.msgRange) && n.msgRange[0] === delStart && n.msgRange[1] === delEnd),
+            );
+            lore.plots = lore.plots.filter(
+                (p) => p.is_manual || !(Array.isArray(p.msgRange) && p.msgRange[0] === delStart && p.msgRange[1] === delEnd),
+            );
+            for (const p of lore.plots) {
+                if (
+                    p &&
+                    Array.isArray(p.resolved_by_range) &&
+                    p.resolved_by_range[0] === delStart &&
+                    p.resolved_by_range[1] === delEnd
+                ) {
+                    p.is_resolved = false;
+                    p.resolved_msg_id = null;
+                    delete p.resolved_by_range;
+                }
+            }
+            lore.permanentChanges = lore.permanentChanges.filter(
+                (c) => c.is_manual || !(Array.isArray(c.msgRange) && c.msgRange[0] === delStart && c.msgRange[1] === delEnd),
+            );
+        }
+    }
     recalculateLastSummarizedIndex(store);
     await saveChatStore();
     return true;
@@ -599,7 +468,6 @@ export async function deleteMemory(id, kind = 'episodic') {
 
 /**
  * 현재 채팅의 모든 요약 기억 및 챕터 일괄 삭제
- * - 삭제된 기존 대화 구간들이 임의로 자동 재요약되지 않도록 현재까지의 범위를 deletedRanges 및 lastSummarizedIndex에 보존
  */
 export async function deleteAllMemories() {
     const store = getChatStore();
@@ -623,6 +491,14 @@ export async function deleteAllMemories() {
     store.chapters = [];
     store.ducky = [];
     store.failedQueue = [];
+    if (store.duckLore) {
+        const lore = normalizeDuckLoreStore(store.duckLore);
+        lore.npcs = lore.npcs.filter((n) => n?.is_manual);
+        lore.plots = lore.plots.filter((p) => p?.is_manual);
+        lore.permanentChanges = lore.permanentChanges.filter((c) => c?.is_manual);
+        lore.anchorUpdateSuggested = false;
+        lore.anchorUpdateReason = '';
+    }
     if (maxCovered >= 0) {
         store.deletedRanges = [[0, maxCovered]];
         store.lastSummarizedIndex = maxCovered;
@@ -636,10 +512,6 @@ export async function deleteAllMemories() {
 
 /**
  * 기억/챕터의 한글 번역 본문 저장
- * @param {string} id
- * @param {string} summaryKo
- * @param {'episodic'|'chapter'} [kind='episodic']
- * @param {string} [expectedChatKey]
  */
 export async function saveMemoryTranslation(id, summaryKo, kind = 'episodic', expectedChatKey) {
     if (expectedChatKey && getCurrentChatKey() !== expectedChatKey) return null;
@@ -658,9 +530,6 @@ export async function saveMemoryTranslation(id, summaryKo, kind = 'episodic', ex
 
 /**
  * 기억 Pin / Mute 토글
- * @param {string} id
- * @param {'pinned'|'muted'} field
- * @param {'episodic'|'chapter'} [kind='episodic']
  */
 export async function toggleMemoryFlag(id, field, kind = 'episodic') {
     const store = getChatStore();
@@ -671,7 +540,6 @@ export async function toggleMemoryFlag(id, field, kind = 'episodic') {
     if (!target) return null;
 
     target[field] = !target[field];
-    // Pin을 켜면 자동으로 Mute 해제, Mute를 켜면 Pin 해제
     if (field === 'pinned' && target.pinned) target.muted = false;
     if (field === 'muted' && target.muted) target.pinned = false;
     target.updatedAt = Date.now();
@@ -681,69 +549,7 @@ export async function toggleMemoryFlag(id, field, kind = 'episodic') {
 }
 
 /**
- * 현재 상태 시트 수동 저장
- * - 사용자가 소지품에서 삭제한 항목은 manuallyRemovedItems에 기록하여 다음 요약에서 멋대로 다시 살아나지 않도록 방지
- * @param {Partial<ReturnType<typeof createEmptyStateSheet>>} updates
- */
-export async function updateStateSheetManual(updates) {
-    const store = getChatStore();
-    if (!store) return null;
-
-    const prevItems = [
-        ...(store.stateSheet.charInventory || '').split(/,\s*/),
-        ...(store.stateSheet.userInventory || '').split(/,\s*/),
-    ]
-        .map((s) => s.replace(/^[-+\s]+/, '').trim().toLowerCase())
-        .filter(Boolean);
-
-    const newCharInv = cleanInventoryString(
-        updates.charInventory !== undefined ? updates.charInventory : (updates.inventory ?? store.stateSheet.charInventory ?? ''),
-        [],
-    );
-    const newUserInv = cleanInventoryString(
-        updates.userInventory !== undefined ? updates.userInventory : (store.stateSheet.userInventory ?? ''),
-        [],
-    );
-
-    const currentItemsSet = new Set(
-        [...newCharInv.split(/,\s*/), ...newUserInv.split(/,\s*/)]
-            .map((s) => s.trim().toLowerCase())
-            .filter(Boolean),
-    );
-
-    const removedNow = new Set(
-        (Array.isArray(store.stateSheet.manuallyRemovedItems) ? store.stateSheet.manuallyRemovedItems : [])
-            .map((s) => String(s || '').trim().toLowerCase())
-            .filter((s) => s && !currentItemsSet.has(s)),
-    );
-    for (const oldItem of prevItems) {
-        if (!currentItemsSet.has(oldItem)) {
-            removedNow.add(oldItem);
-        }
-    }
-
-    store.stateSheet = {
-        location: stripParentheticalKorean(String(updates.location ?? store.stateSheet.location ?? '').trim()),
-        time: stripParentheticalKorean(String(updates.time ?? store.stateSheet.time ?? '').trim()),
-        charOutfit: stripParentheticalKorean(String(updates.charOutfit ?? store.stateSheet.charOutfit ?? '').trim()),
-        userOutfit: stripParentheticalKorean(String(updates.userOutfit ?? store.stateSheet.userOutfit ?? '').trim()),
-        charInventory: newCharInv,
-        userInventory: newUserInv,
-        inventory: newCharInv,
-        manuallyRemovedItems: Array.from(removedNow),
-        relationship: stripParentheticalKorean(String(updates.relationship ?? store.stateSheet.relationship ?? '').trim()),
-        goalsPromises: stripParentheticalKorean(String(updates.goalsPromises ?? store.stateSheet.goalsPromises ?? '').trim()),
-        updatedAt: Date.now(),
-    };
-
-    await saveChatStore();
-    return store.stateSheet;
-}
-
-/**
- * 기억 항목의 Ducky 캐릭터 분석 데이터 저장/수정
- * @param {string} memoryId
- * @param {{ emotionEmoji?: string, emotionLabelKo?: string, charQuote?: string, personalityAndRelationshipKo?: string, characterInsightEn?: string }} duckyPatch
+ * 기억 항목의 Ducky 캐릭터 분석 데이터 저장/수정 (하위 호환용)
  */
 export async function saveMemoryDucky(memoryId, duckyPatch) {
     const store = getChatStore();
@@ -770,16 +576,6 @@ export async function saveMemoryDucky(memoryId, duckyPatch) {
 
 /**
  * 중기 챕터(Arc) 압축 저장
- * @param {{
- *   sourceMemoryIds: string[],
- *   msgRange: [number, number],
- *   summary: string,
- *   keywordsEn: string[],
- *   keywordsKo: string[],
- *   embedding: number[],
- *   embeddingDim: number,
- * }} chapterData
- * @param {string} [expectedChatKey]
  */
 export async function addChapterSummary(chapterData, expectedChatKey) {
     if (expectedChatKey && getCurrentChatKey() !== expectedChatKey) return null;
@@ -836,9 +632,6 @@ export async function addChapterSummary(chapterData, expectedChatKey) {
 
 /**
  * 실패 큐에 구간 등록 (중복 구간은 시도 횟수만 증가)
- * @param {[number, number]} msgRange
- * @param {string} reason
- * @param {string} [expectedChatKey]
  */
 export async function recordFailedRange(msgRange, reason, expectedChatKey) {
     if (expectedChatKey && getCurrentChatKey() !== expectedChatKey) return null;
@@ -870,7 +663,6 @@ export async function recordFailedRange(msgRange, reason, expectedChatKey) {
 
 /**
  * 실패 큐 항목 제거
- * @param {string} [failId] - 생략 시 전체 비우기
  */
 export async function clearFailedQueue(failId) {
     const store = getChatStore();
@@ -885,13 +677,11 @@ export async function clearFailedQueue(failId) {
 
 /**
  * RAG 주입 디버거 스냅샷 저장
- * @param {Record<string, any>} debugInfo
  */
 export async function saveLastInjectionDebug(debugInfo) {
     const store = getChatStore();
     if (!store) return;
     store.lastInjectionDebug = debugInfo;
-    // 디버거 정보는 빈번히 갱신되므로 메타데이터 저장은 실패해도 생성을 막지 않음
     try {
         await saveChatStore();
     } catch (err) {
@@ -901,8 +691,7 @@ export async function saveLastInjectionDebug(debugInfo) {
 
 /**
  * 메시지 삭제 동기화 (`MESSAGE_DELETED`)
- * - SillyTavern은 삭제 시 chat.length 또는 deletedIndex를 전달하므로
- *   범위 초과 제거 + startHash/endHash 비교로 중간 메시지 삭제에 따른 인덱스 밀림까지 정밀 감지
+ * - 기억·챕터·감정기억(Ducky)·세계관 수첩(DuckLore)·커뮤니티(DuckBoard)를 현재 살아 있는 메시지 범위로 정밀 롤백
  * @param {number} [deletedArg]
  */
 export async function syncOnMessageDeleted(deletedArg) {
@@ -916,11 +705,14 @@ export async function syncOnMessageDeleted(deletedArg) {
     let affected = 0;
 
     // 1. 존재하지 않는 메시지 구간 제거 + 해시 불일치(중간 삭제로 인한 인덱스 밀림) 시 stale 표시
+    let memoryRemovedOrStaled = false;
+    const staleRangeKeys = new Set();
     const keptMemories = [];
     for (const m of store.memories) {
         const [start, end] = m.msgRange || [0, 0];
         if (start >= chatLen || end >= chatLen || start >= cutoff) {
             affected++;
+            memoryRemovedOrStaled = true;
             continue;
         }
         const startHashNow = hashText(chat[start]?.mes || '');
@@ -929,6 +721,8 @@ export async function syncOnMessageDeleted(deletedArg) {
         const endMismatch = Boolean(m.anchorHashes?.endHash && m.anchorHashes.endHash !== endHashNow);
 
         if (end >= cutoff || startMismatch || endMismatch) {
+            staleRangeKeys.add(`${start}:${end}`);
+            memoryRemovedOrStaled = true;
             if (!m.stale) {
                 m.stale = true;
                 m.updatedAt = Date.now();
@@ -939,17 +733,38 @@ export async function syncOnMessageDeleted(deletedArg) {
     }
     store.memories = keptMemories;
 
-    // 2. 챕터 동기화 (범위 초과 시 제거)
+    const validMemIdSet = new Set(store.memories.filter((m) => !m.stale).map((m) => m.id));
+
+    // 2. 챕터 동기화
+    const removedOrStaleChapterIds = new Set();
     store.chapters = store.chapters.filter((c) => {
         const [start, end] = c.msgRange || [0, 0];
         if (start >= chatLen || end >= chatLen || start >= cutoff) {
+            removedOrStaleChapterIds.add(c.id);
             affected++;
             return false;
         }
+        const hasInvalidSource =
+            Array.isArray(c.sourceMemoryIds) && c.sourceMemoryIds.some((sid) => !validMemIdSet.has(sid));
+        if (end >= cutoff || hasInvalidSource) {
+            removedOrStaleChapterIds.add(c.id);
+            if (!c.stale) {
+                c.stale = true;
+                c.updatedAt = Date.now();
+                affected++;
+            }
+        }
         return true;
     });
+    if (removedOrStaleChapterIds.size > 0) {
+        for (const m of store.memories) {
+            if (m.compressedInto && removedOrStaleChapterIds.has(m.compressedInto)) {
+                m.compressedInto = null;
+            }
+        }
+    }
 
-    // 2-B. Ducky 감정기억 동기화 (삭제된 메시지 구간 이후에 생성된 감정 기억 제거/무효화)
+    // 2-B. Ducky 감정기억 동기화
     if (Array.isArray(store.ducky)) {
         store.ducky = store.ducky.filter((emo) => {
             if (!emo) return false;
@@ -958,14 +773,34 @@ export async function syncOnMessageDeleted(deletedArg) {
                 affected++;
                 return false;
             }
+            if (end >= cutoff || staleRangeKeys.has(`${start}:${end}`)) {
+                if (!emo.stale) {
+                    emo.stale = true;
+                    emo.updatedAt = Date.now();
+                    affected++;
+                }
+            }
+            if (Array.isArray(emo.resolved_by_range)) {
+                const [rStart, rEnd] = emo.resolved_by_range;
+                if (rStart >= chatLen || rEnd >= chatLen || rStart >= cutoff || staleRangeKeys.has(`${rStart}:${rEnd}`)) {
+                    emo.is_resolved = false;
+                    emo.is_active = true;
+                    delete emo.resolved_by_range;
+                    emo.updatedAt = Date.now();
+                    affected++;
+                }
+            }
             return true;
         });
     }
 
+    // 2-C. DuckLore(세계관 수첩) 동기화 (삭제 구간 NPC·복선·영구변화 롤백 및 회수 복선 원복)
+    affected += syncDuckLoreOnMessageDeleted(store, { chatLen, cutoff, staleRangeKeys });
+
     // 3. 실패 큐 및 삭제 구간 범위 초과 정리
     store.failedQueue = store.failedQueue.filter((f) => {
-        const [, end] = f.msgRange || [0, 0];
-        return end < chatLen;
+        const [start, end] = f.msgRange || [0, 0];
+        return start < chatLen && end < chatLen && start < cutoff;
     });
     if (Array.isArray(store.deletedRanges)) {
         store.deletedRanges = store.deletedRanges
@@ -973,12 +808,51 @@ export async function syncOnMessageDeleted(deletedArg) {
             .map((r) => [r[0], Math.min(r[1], chatLen - 1)]);
     }
 
-    // 4. DuckBoard lastGeneratedMsgId 동기화 (메시지 삭제 시 현재 길이 또는 삭제 지점 직전으로 안전 보정)
+    // 4. DuckBoard 동기화
     let boardAdjusted = false;
     if (store.duckBoard && typeof store.duckBoard === 'object') {
+        const maxValidIdx = chatLen > 0 ? chatLen - 1 : -1;
+
+        if (Array.isArray(store.duckBoard.posts)) {
+            const beforePosts = store.duckBoard.posts.length;
+            store.duckBoard.posts = store.duckBoard.posts.filter((p) => {
+                if (!p || p.isUser) return Boolean(p);
+                if (Number.isFinite(Number(p.sourceMaxMsgId)) && Number(p.sourceMaxMsgId) > maxValidIdx) {
+                    return false;
+                }
+                return true;
+            });
+            if (store.duckBoard.posts.length !== beforePosts) {
+                boardAdjusted = true;
+            }
+        }
+
+        if (Array.isArray(store.duckBoard.pendingRumors) && store.duckBoard.pendingRumors.length > 0) {
+            const validPostIds = new Set((store.duckBoard.posts || []).map((p) => p.id));
+            const beforeRumors = store.duckBoard.pendingRumors.length;
+            store.duckBoard.pendingRumors = store.duckBoard.pendingRumors.filter((r) => {
+                if (!r) return false;
+                if (r.postId && !validPostIds.has(r.postId)) return false;
+                if (Number.isFinite(Number(r.sourceMaxMsgId)) && Number(r.sourceMaxMsgId) > maxValidIdx) return false;
+                return true;
+            });
+            if (store.duckBoard.pendingRumors.length !== beforeRumors) {
+                boardAdjusted = true;
+            }
+        }
+
+        const latestValidMem = [...store.memories]
+            .filter((m) => !m.stale && !m.muted)
+            .sort((a, b) => (a.msgRange?.[1] ?? 0) - (b.msgRange?.[1] ?? 0))
+            .at(-1);
+        const expectedVis = latestValidMem?.sceneVisibility || 'PUBLIC';
+        if (memoryRemovedOrStaled && store.duckBoard.lastSceneVisibility !== expectedVis) {
+            store.duckBoard.lastSceneVisibility = expectedVis;
+            boardAdjusted = true;
+        }
+
         const rawPrev = Number(store.duckBoard.lastGeneratedMsgId);
         const prevLastGen = Number.isFinite(rawPrev) ? Math.trunc(rawPrev) : -1;
-        const maxValidIdx = chatLen > 0 ? chatLen - 1 : -1;
         let nextLastGen = prevLastGen;
         if (chatLen === 0) {
             nextLastGen = -1;
@@ -1002,8 +876,6 @@ export async function syncOnMessageDeleted(deletedArg) {
 
 /**
  * 메시지 스와이프 / 수정 동기화 (`MESSAGE_SWIPED`, `MESSAGE_EDITED`)
- * - 이미 요약된 구간에 속한 메시지가 변경되었을 때 해당 기억을 stale(재요약 필요) 상태로 표시
- * @param {number} messageIndex
  */
 export async function syncOnMessageMutated(messageIndex) {
     const store = getChatStore();
@@ -1046,7 +918,6 @@ export async function syncOnMessageMutated(messageIndex) {
         }
     }
 
-    // 미요약 최신 구간 또는 최신 메시지가 스와이프/수정된 경우 DuckBoard 수동 새로고침이 모드 A로 즉시 반영할 수 있도록 lastGeneratedMsgId 보정
     let boardMutated = false;
     if (store.duckBoard && typeof store.duckBoard === 'object') {
         const rawPrev = Number(store.duckBoard.lastGeneratedMsgId);
@@ -1065,8 +936,6 @@ export async function syncOnMessageMutated(messageIndex) {
 
 /**
  * 설정된 임베딩 차원과 일치하지 않거나 벡터가 비어 있는 모든 기억·챕터·감정기억(Ducky) 일괄 재임베딩
- * @param {number} targetDimension
- * @param {(progress: { done: number, total: number }) => void} [onProgress]
  */
 export async function reembedAllMemories(targetDimension, onProgress) {
     const store = getChatStore();
@@ -1118,8 +987,6 @@ export async function reembedAllMemories(targetDimension, onProgress) {
 
 /**
  * 민감 정보(API Key 등) 재귀 제거 가드
- * @param {any} obj
- * @returns {any}
  */
 function stripSensitiveFields(obj) {
     if (Array.isArray(obj)) return obj.map(stripSensitiveFields);
@@ -1135,8 +1002,7 @@ function stripSensitiveFields(obj) {
 }
 
 /**
- * 현재 채팅 기억 JSON 백업 데이터 생성 (API Key 절대 미포함)
- * @returns {string}
+ * 현재 채팅 기억 JSON 백업 데이터 생성 (API Key 절대 미포함, DuckLore 포함)
  */
 export function exportChatBackupJson() {
     const store = getChatStore();
@@ -1150,7 +1016,7 @@ export function exportChatBackupJson() {
         lastSummarizedIndex: store.lastSummarizedIndex,
         trackedChars: store.trackedChars,
         personaAnchors: store.personaAnchors,
-        stateSheet: store.stateSheet,
+        duckLore: store.duckLore,
         memories: store.memories,
         chapters: store.chapters,
         ducky: store.ducky,
@@ -1160,9 +1026,7 @@ export function exportChatBackupJson() {
 }
 
 /**
- * 백업 JSON 데이터를 현재 채팅 스토어로 가져오기 (검증 + 민감 필드 배제)
- * @param {string} jsonText
- * @returns {Promise<{ memoriesCount: number, chaptersCount: number, duckyCount: number }>}
+ * 백업 JSON 데이터를 현재 채팅 스토어로 가져오기 (구버전 백업 파일의 state/stateSheet는 무시하고 호환성 유지)
  */
 export async function importChatBackupJson(jsonText) {
     const store = getChatStore();
@@ -1189,6 +1053,10 @@ export async function importChatBackupJson(jsonText) {
     if (sanitized.personaAnchors && typeof sanitized.personaAnchors === 'object' && !Array.isArray(sanitized.personaAnchors)) {
         store.personaAnchors = { ...sanitized.personaAnchors };
         store.personaAnchorsInitialized = Object.keys(store.personaAnchors).length > 0;
+    }
+
+    if (sanitized.duckLore && typeof sanitized.duckLore === 'object') {
+        store.duckLore = normalizeDuckLoreStore(sanitized.duckLore);
     }
 
     if (Array.isArray(sanitized.ducky)) {
@@ -1239,18 +1107,6 @@ export async function importChatBackupJson(jsonText) {
           }))
         : [];
 
-    if (sanitized.stateSheet && typeof sanitized.stateSheet === 'object') {
-        store.stateSheet = {
-            ...createEmptyStateSheet(),
-            location: String(sanitized.stateSheet.location || '').trim(),
-            time: String(sanitized.stateSheet.time || '').trim(),
-            inventory: String(sanitized.stateSheet.inventory || '').trim(),
-            relationship: String(sanitized.stateSheet.relationship || '').trim(),
-            goalsPromises: String(sanitized.stateSheet.goalsPromises || '').trim(),
-            updatedAt: Number(sanitized.stateSheet.updatedAt) || Date.now(),
-        };
-    }
-
     store.failedQueue = [];
     recalculateLastSummarizedIndex(store);
     await saveChatStore();
@@ -1258,5 +1114,6 @@ export async function importChatBackupJson(jsonText) {
     return {
         memoriesCount: store.memories.length,
         chaptersCount: store.chapters.length,
+        duckyCount: store.ducky.length,
     };
 }

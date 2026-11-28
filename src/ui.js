@@ -7,7 +7,9 @@
  */
 
 import { SUMMARY_INTERVAL_MAX, SUMMARY_INTERVAL_MIN } from './constants.js';
+import { testDuckBoardProfileConnection } from './duckBoard.js';
 import { mountDuckBoardUI, syncDuckBoardWandButton } from './duckBoardUI.js';
+import { bindDuckLoreUIEvents, renderDuckLoreTab, setDuckLoreUIRefreshHook } from './duckLoreUI.js';
 import { bindDuckyUIEvents, renderDuckyTab, setDuckyUIRefreshHook } from './duckyUI.js';
 import { testEmbeddingConnection } from './embedder.js';
 import { clearInjectedPrompts, clearRumorPrompt, previewAndSyncInjection } from './injector.js';
@@ -21,7 +23,6 @@ import {
     importChatBackupJson,
     reembedAllMemories,
     toggleMemoryFlag,
-    updateStateSheetManual,
 } from './memoryManager.js';
 import { getSettings, updateSettings } from './settings.js';
 import {
@@ -94,8 +95,10 @@ export async function mountUI(templateUrl) {
     mountDuckBoardUI();
 
     setDuckyUIRefreshHook(() => refreshAllUI());
+    setDuckLoreUIRefreshHook(() => refreshAllUI());
     bindAllEvents();
     bindDuckyUIEvents();
+    bindDuckLoreUIEvents();
     setSummarizerStatusListener((status) => {
         updateQueueBadges(status);
         if (!status.processing) {
@@ -153,14 +156,14 @@ export function closeMainModal() {
 }
 
 /**
- * 5개 독립 탭 전환 ([요약된 기억] / [현재 상태 시트] / [수동 요약] / [주입 기억] / [설정])
- * @param {'memory'|'state'|'manual'|'injected'|'settings'} tab
+ * 6개 독립 탭 전환 ([요약된 기억] / [감정기억 (Ducky)] / [세계관 수첩] / [수동 요약] / [주입 기억] / [설정])
+ * @param {'memory'|'ducky'|'lore'|'manual'|'injected'|'settings'} tab
  */
 function switchTab(tab) {
     const tabMap = {
         memory: ['dm_tab_btn_memory', 'dm_view_memory'],
         ducky: ['dm_tab_btn_ducky', 'dm_view_ducky'],
-        state: ['dm_tab_btn_state', 'dm_view_state'],
+        lore: ['dm_tab_btn_lore', 'dm_view_lore'],
         manual: ['dm_tab_btn_manual', 'dm_view_manual'],
         injected: ['dm_tab_btn_injected', 'dm_view_injected'],
         settings: ['dm_tab_btn_settings', 'dm_view_settings'],
@@ -258,6 +261,8 @@ export function refreshAllUI() {
     if (!is1on1 || !store) {
         const tabBadge = document.getElementById('dm_tab_mem_badge');
         if (tabBadge) tabBadge.textContent = '0';
+        const loreBadge = document.getElementById('dm_tab_lore_badge');
+        if (loreBadge) loreBadge.textContent = '0';
         return;
     }
 
@@ -296,7 +301,7 @@ export function refreshAllUI() {
     renderUnsummarizedGaps();
     renderMemoryList(store);
     renderDuckyTab();
-    renderStateSheet(store.stateSheet);
+    renderDuckLoreTab();
     renderRagDebugger(store.lastInjectionDebug);
     renderFailedQueue(store.failedQueue);
 }
@@ -523,35 +528,7 @@ function renderMemoryCardHtml(item) {
 }
 
 /**
- * 상태 시트 UI 반영
- */
-function renderStateSheet(stateSheet) {
-    if (!stateSheet) return;
-    const setVal = (id, val) => {
-        const el = document.getElementById(id);
-        if (el && document.activeElement !== el) {
-            el.value = val || '';
-        }
-    };
-    setVal('dm_state_location', stateSheet.location);
-    setVal('dm_state_time', stateSheet.time);
-    setVal('dm_state_char_outfit', stateSheet.charOutfit);
-    setVal('dm_state_user_outfit', stateSheet.userOutfit);
-    setVal('dm_state_char_inventory', stateSheet.charInventory || stateSheet.inventory);
-    setVal('dm_state_user_inventory', stateSheet.userInventory);
-    setVal('dm_state_relationship', stateSheet.relationship);
-    setVal('dm_state_goals', stateSheet.goalsPromises);
-
-    const tsEl = document.getElementById('dm_state_updated_at');
-    if (tsEl) {
-        tsEl.textContent = stateSheet.updatedAt
-            ? `최근 갱신: ${new Date(stateSheet.updatedAt).toLocaleString('ko-KR')}`
-            : '미기록';
-    }
-}
-
-/**
- * 주입 중인 기억 Raw Data 및 RAG 분석 렌더링
+ * 주입 중인 기억 Raw Data 및 RAG 분석 렌더링 (DuckLore `<world_lore_and_plots>` 및 조건부 `<mentioned_npcs>` 포함)
  */
 function renderRagDebugger(debug) {
     const summaryEl = document.getElementById('dm_debug_token_summary');
@@ -621,6 +598,37 @@ function renderRagDebugger(debug) {
         `
         : `<div class="dm-muted-small">선택되어 주입된 기억이 없습니다.</div>`;
 
+    const mentionedList = Array.isArray(debug.mentionedNpcs) ? debug.mentionedNpcs : [];
+    const mentionedBadgesHtml =
+        mentionedList.length > 0
+            ? mentionedList
+                  .map(
+                      (m) =>
+                          `<span class="dm-badge dm-badge-active">👤 ${escapeHtml(m.name_ko || m.name_en)} (키워드: "${escapeHtml(m.matchedKeyword)}")</span>`,
+                  )
+                  .join(' ')
+            : `<span class="dm-muted-small">이번 턴 언급된 NPC 없음 (NPC 주입 토큰 0원 방어 작동)</span>`;
+
+    const duckLoreDebugHtml = `
+        <div class="dm-sub-block">
+            <div class="dm-sub-block-header">
+                <h4>📖 세계관 수첩 (DuckLore) 분리 주입 현황</h4>
+                <span class="dm-muted-small">정적 로어 ${debug.worldLoreTokens ?? 0}t · 조건부 NPC ${debug.mentionedNpcsTokens ?? 0}t</span>
+            </div>
+            <div class="dm-form-grid">
+                <div>
+                    <div class="dm-label">상단 고정 <code>&lt;world_lore_and_plots&gt;</code> (${debug.worldLoreTokens ?? 0} 토큰 · 영구변화 ${debug.worldLoreCounts?.permanent ?? 0}건 / 복선 ${debug.worldLoreCounts?.plots ?? 0}건)</div>
+                    <pre class="dm-debug-pre">${escapeHtml(debug.worldLorePrompt || '(주입된 영구 설정 변화 · 진행중 복선 없음)')}</pre>
+                </div>
+                <div>
+                    <div class="dm-label">하단 조건부 동적 <code>&lt;mentioned_npcs&gt;</code> (${debug.mentionedNpcsTokens ?? 0} 토큰 · 매칭 ${mentionedList.length}명)</div>
+                    <div class="dm-inline-row" style="margin-bottom: 5px;">${mentionedBadgesHtml}</div>
+                    <pre class="dm-debug-pre">${escapeHtml(debug.mentionedNpcsPrompt || '(언급된 NPC 없음 — 0 토큰)')}</pre>
+                </div>
+            </div>
+        </div>
+    `;
+
     const rawJsonPayload = JSON.stringify(
         {
             timestamp: new Date(debug.timestamp).toISOString(),
@@ -629,11 +637,19 @@ function renderRagDebugger(debug) {
             tokens: {
                 static: debug.staticTokens,
                 dynamic: debug.dynamicTokens,
+                worldLoreStatic: debug.worldLoreTokens ?? 0,
+                mentionedNpcsDynamic: debug.mentionedNpcsTokens ?? 0,
                 total: debug.totalTokens,
             },
             injectionPlacement: {
                 static: { key: 'DuckMemory_Static', position: debug.staticPosition, role: debug.staticRole },
                 dynamic: { key: 'DuckMemory_Dynamic', position: 'IN_CHAT', depth: debug.dynamicDepth, role: debug.dynamicRole },
+            },
+            duckLore: {
+                worldLoreCounts: debug.worldLoreCounts || { permanent: 0, plots: 0 },
+                worldLorePrompt: debug.worldLorePrompt || '',
+                mentionedNpcs: mentionedList,
+                mentionedNpcsPrompt: debug.mentionedNpcsPrompt || '',
             },
             queryRaw: debug.queryRaw,
             queryRewritten: debug.queryRewritten,
@@ -666,6 +682,7 @@ function renderRagDebugger(debug) {
             ${debug.queryRewritten ? `<div><strong>영문 재작성 쿼리:</strong> ${escapeHtml(debug.queryRewritten)}</div>` : ''}
             ${debug.queryEmbedError ? `<div class="dm-test-err"><strong>임베딩 폴백 사유:</strong> ${escapeHtml(debug.queryEmbedError)}</div>` : ''}
         </div>
+        ${duckLoreDebugHtml}
         ${rowsHtml}
         <div class="dm-form-grid">
             <div>
@@ -721,37 +738,56 @@ function renderFailedQueue(failedQueue) {
 }
 
 /**
- * 연결 프로필 드롭다운 채우기 (`extension_settings.connectionManager.profiles`)
+ * 연결 프로필 드롭다운 2종 동시 채우기 (`extension_settings.connectionManager.profiles`)
+ * - 1) `#dm_set_profile`: DuckMemory용 연결 프로필 (요약 · 감정 · 번역 · 수첩)
+ * - 2) `#dm_set_db_profile`: DuckBoard용 연결 프로필 (최상단 "DuckMemory 프로필과 동일 (기본값)" + 삭제된 ID 선택 시 자동 폴백 표시)
  */
-export function populateConnectionProfiles(selectedId) {
-    const select = document.getElementById('dm_set_profile');
-    if (!select) return;
-
+export function populateConnectionProfiles(selectedSummaryId, selectedBoardId) {
     const profiles = getConnectionProfiles();
-    const currentVal = selectedId ?? getSettings().summaryProfileId ?? '';
+    const settings = getSettings();
 
-    const options = [`<option value="">-- SillyTavern 연결 프로필을 선택하세요 --</option>`];
-    for (const p of profiles) {
-        const meta = [p.api, p.model].filter(Boolean).join(' / ');
-        const label = meta ? `${p.name} (${meta})` : p.name;
-        const selected = p.id === currentVal ? 'selected' : '';
-        options.push(`<option value="${escapeHtml(p.id)}" ${selected}>${escapeHtml(label)}</option>`);
+    const selectSummary = document.getElementById('dm_set_profile');
+    if (selectSummary) {
+        const currentVal = selectedSummaryId ?? settings.summaryProfileId ?? '';
+        const options = [`<option value="">-- SillyTavern 연결 프로필을 선택하세요 --</option>`];
+        for (const p of profiles) {
+            const meta = [p.api, p.model].filter(Boolean).join(' / ');
+            const label = meta ? `${p.name} (${meta})` : p.name;
+            const selected = p.id === currentVal ? 'selected' : '';
+            options.push(`<option value="${escapeHtml(p.id)}" ${selected}>${escapeHtml(label)}</option>`);
+        }
+        if (currentVal && !profiles.some((p) => p.id === currentVal)) {
+            options.push(
+                `<option value="${escapeHtml(currentVal)}" selected>[삭제되었거나 찾을 수 없는 프로필: ${escapeHtml(currentVal)}]</option>`,
+            );
+        }
+        selectSummary.innerHTML = options.join('');
     }
 
-    if (currentVal && !profiles.some((p) => p.id === currentVal)) {
-        options.push(
-            `<option value="${escapeHtml(currentVal)}" selected>[삭제되었거나 찾을 수 없는 프로필: ${escapeHtml(currentVal)}]</option>`,
-        );
+    const selectBoard = document.getElementById('dm_set_db_profile');
+    if (selectBoard) {
+        const currentBoardVal = selectedBoardId ?? settings.duckBoardProfileId ?? '';
+        const boardOptions = [`<option value="" ${!currentBoardVal ? 'selected' : ''}>DuckMemory 프로필과 동일 (기본값)</option>`];
+        for (const p of profiles) {
+            const meta = [p.api, p.model].filter(Boolean).join(' / ');
+            const label = meta ? `${p.name} (${meta})` : p.name;
+            const selected = p.id === currentBoardVal ? 'selected' : '';
+            boardOptions.push(`<option value="${escapeHtml(p.id)}" ${selected}>${escapeHtml(label)}</option>`);
+        }
+        if (currentBoardVal && !profiles.some((p) => p.id === currentBoardVal)) {
+            boardOptions.push(
+                `<option value="${escapeHtml(currentBoardVal)}" selected>[삭제된 프로필: ${escapeHtml(currentBoardVal)} → DuckMemory 프로필로 자동 폴백됨]</option>`,
+            );
+        }
+        selectBoard.innerHTML = boardOptions.join('');
     }
-
-    select.innerHTML = options.join('');
 }
 
 /**
  * [화면 2] 설정 입력 폼 동기화
  */
 function syncSettingsForm(settings) {
-    populateConnectionProfiles(settings.summaryProfileId);
+    populateConnectionProfiles(settings.summaryProfileId, settings.duckBoardProfileId);
 
     const setChecked = (id, val) => {
         const el = document.getElementById(id);
@@ -768,9 +804,11 @@ function syncSettingsForm(settings) {
     setChecked('dm_set_force_temp', settings.forceTemperature);
     setChecked('dm_set_auto_translate', settings.autoTranslateKo);
     setChecked('dm_set_db_enabled', settings.duckBoardEnabled);
+    setChecked('dm_set_db_force_temp', settings.duckBoardForceTemperature);
     setChecked('dm_set_db_auto_gen', settings.duckBoardAutoGenerateOnSummary);
     setValue('dm_set_db_public_turns', settings.duckBoardPublicTurnCount);
     setValue('dm_set_db_char_rate', settings.duckBoardCharAppearRate);
+    setValue('dm_set_db_npc_rate', settings.duckBoardNpcCameoRate);
     setChecked('dm_set_db_rumor_inject', settings.duckBoardRumorInjectEnabled);
     setValue('dm_set_gemini_key', settings.geminiApiKey);
     setValue('dm_set_embed_dim', settings.embeddingDimension);
@@ -844,7 +882,7 @@ function bindAllEvents() {
 
     document.getElementById('dm_tab_btn_memory')?.addEventListener('click', () => switchTab('memory'));
     document.getElementById('dm_tab_btn_ducky')?.addEventListener('click', () => switchTab('ducky'));
-    document.getElementById('dm_tab_btn_state')?.addEventListener('click', () => switchTab('state'));
+    document.getElementById('dm_tab_btn_lore')?.addEventListener('click', () => switchTab('lore'));
     document.getElementById('dm_tab_btn_manual')?.addEventListener('click', () => switchTab('manual'));
     document.getElementById('dm_tab_btn_injected')?.addEventListener('click', () => switchTab('injected'));
     document.getElementById('dm_tab_btn_settings')?.addEventListener('click', () => switchTab('settings'));
@@ -957,27 +995,6 @@ function bindAllEvents() {
             btn.innerHTML = `<i class="fa-solid fa-rotate"></i> 전체 기억 재임베딩`;
             refreshAllUI();
         }
-    });
-
-    // 상태 시트 저장 (캐릭터/사용자 의상·소지품 분리 저장 + 다음 대화 프롬프트에 즉시 반영)
-    document.getElementById('dm_save_state_btn')?.addEventListener('click', async () => {
-        await updateStateSheetManual({
-            location: document.getElementById('dm_state_location')?.value || '',
-            time: document.getElementById('dm_state_time')?.value || '',
-            charOutfit: document.getElementById('dm_state_char_outfit')?.value || '',
-            userOutfit: document.getElementById('dm_state_user_outfit')?.value || '',
-            charInventory: document.getElementById('dm_state_char_inventory')?.value || '',
-            userInventory: document.getElementById('dm_state_user_inventory')?.value || '',
-            relationship: document.getElementById('dm_state_relationship')?.value || '',
-            goalsPromises: document.getElementById('dm_state_goals')?.value || '',
-        });
-        try {
-            await previewAndSyncInjection();
-        } catch {
-            // 채팅 미진입 상태 등 무시
-        }
-        notify('success', '현재 상태 시트(의상·소지품)가 저장되고 다음 대화 프롬프트에 즉시 반영되었습니다.');
-        refreshAllUI();
     });
 
     // 현재 입력 기준 주입 시뮬레이션 & Raw JSON 복사
@@ -1356,11 +1373,14 @@ function bindSettingsEvents() {
         updateSettings({ summaryProfileId: e.target.value });
     });
 
-    document.getElementById('dm_refresh_profiles_btn')?.addEventListener('click', () => {
+    const handleRefreshAllProfileDropdowns = () => {
         populateConnectionProfiles();
         const count = getConnectionProfiles().length;
-        notify('info', `연결 프로필 목록을 새로고침했습니다 (${count}개 감지).`);
-    });
+        notify('info', `DuckMemory · DuckBoard 연결 프로필 목록을 동시에 새로고침했습니다 (${count}개 감지).`);
+    };
+
+    document.getElementById('dm_refresh_profiles_btn')?.addEventListener('click', handleRefreshAllProfileDropdowns);
+    document.getElementById('dm_refresh_db_profiles_btn')?.addEventListener('click', handleRefreshAllProfileDropdowns);
 
     document.getElementById('dm_test_profile_btn')?.addEventListener('click', async (e) => {
         const btn = e.currentTarget;
@@ -1484,9 +1504,43 @@ function bindSettingsEvents() {
         }
         refreshAllUI();
     });
+    document.getElementById('dm_set_db_profile')?.addEventListener('change', (e) => {
+        updateSettings({ duckBoardProfileId: e.target.value });
+    });
+    document.getElementById('dm_set_db_force_temp')?.addEventListener('change', (e) => {
+        updateSettings({ duckBoardForceTemperature: e.target.checked });
+    });
+    document.getElementById('dm_test_db_profile_btn')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        const resultEl = document.getElementById('dm_test_db_profile_result');
+        const dbProfileId = document.getElementById('dm_set_db_profile')?.value ?? '';
+        const dbForceTemp = Boolean(document.getElementById('dm_set_db_force_temp')?.checked);
+        btn.disabled = true;
+        if (resultEl) {
+            resultEl.className = 'dm-test-result';
+            resultEl.textContent = 'DuckBoard 연결 프로필 테스트 중...';
+        }
+        try {
+            const res = await testDuckBoardProfileConnection(dbProfileId, dbForceTemp);
+            if (resultEl) {
+                const tempLabel = res.forcedTemp !== null ? `Temp ${res.forcedTemp} 강제` : '프로필 기본 Temp';
+                const fbLabel = res.usedFallback ? ' [DuckMemory 프로필로 자동 폴백됨]' : '';
+                resultEl.className = 'dm-test-result dm-test-ok';
+                resultEl.textContent = `성공 (${res.elapsedMs}ms · 프로필: ${res.profileName}${fbLabel} · ${tempLabel}) — 응답: ${res.rawPreview}`;
+            }
+        } catch (err) {
+            if (resultEl) {
+                resultEl.className = 'dm-test-result dm-test-err';
+                resultEl.textContent = `실패: ${err.message}`;
+            }
+        } finally {
+            btn.disabled = false;
+        }
+    });
     bindCheck('dm_set_db_auto_gen', 'duckBoardAutoGenerateOnSummary');
     bindNumber('dm_set_db_public_turns', 'duckBoardPublicTurnCount');
     bindNumber('dm_set_db_char_rate', 'duckBoardCharAppearRate');
+    bindNumber('dm_set_db_npc_rate', 'duckBoardNpcCameoRate');
     bindCheck('dm_set_db_rumor_inject', 'duckBoardRumorInjectEnabled');
 
     bindNumber('dm_set_delay_buffer', 'delayBuffer');

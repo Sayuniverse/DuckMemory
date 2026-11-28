@@ -67,8 +67,9 @@ function isDynamicNick(nick) {
 
 /**
  * 닉네임 HTML 포맷 (캐릭터 본인 / 사용자 / 고정닉 / 유동닉 + 원글 작성자 글쓴이 배지 구분)
+ * - NPC 카메오(isNpcCameo)는 정체를 대놓고 스포일러하지 않고 일반 고정닉처럼 자연스럽게 표시하되 툴팁으로만 은근한 힌트 제공
  */
-function formatAuthorHtml(author, isChar, isUser, charFixedNick = '', isOp = false) {
+function formatAuthorHtml(author, isChar, isUser, charFixedNick = '', isOp = false, isNpcCameo = false) {
     const safe = escapeHtml(author || 'ㅇㅇ(118.235)');
     const matchedChar = Boolean(isChar) || (Boolean(charFixedNick) && author === charFixedNick);
     const opBadge = isOp ? ` <span class="db-op-badge" title="원글 작성자">글쓴이</span>` : '';
@@ -81,9 +82,11 @@ function formatAuthorHtml(author, isChar, isUser, charFixedNick = '', isOp = fal
         return `<span class="db-nick db-nick-user">${safe} <span class="db-nick-tag">나</span>${opBadge}</span>`;
     }
     if (isDynamicNick(author)) {
-        return `<span class="db-nick db-nick-anon">${safe}${opBadge}</span>`;
+        const anonTip = isNpcCameo ? ` title="세계관 인물 카메오"` : '';
+        return `<span class="db-nick db-nick-anon"${anonTip}>${safe}${opBadge}</span>`;
     }
-    return `<span class="db-nick db-nick-fixed" title="고정닉">${safe}<span class="db-fixed-dot">●</span>${opBadge}</span>`;
+    const fixedTip = isNpcCameo ? '고정닉 · 세계관 인물 카메오' : '고정닉';
+    return `<span class="db-nick db-nick-fixed" title="${fixedTip}">${safe}<span class="db-fixed-dot">●</span>${opBadge}</span>`;
 }
 
 /**
@@ -146,7 +149,7 @@ export function mountDuckBoardUI() {
                         <div class="dm-sub-block-header">
                             <strong><i class="fa-solid fa-tags"></i> 게시판 이름 및 세계관 맞춤 카테고리 설정</strong>
                             <div class="dm-inline-row">
-                                <button id="db_reinfer_cats_btn" type="button" class="menu_button" title="현재 캐릭터 카드 및 상태 시트 기반으로 세계관 카테고리를 자동 추천합니다">
+                                <button id="db_reinfer_cats_btn" type="button" class="menu_button" title="현재 캐릭터 카드 및 세계관 수첩(DuckLore) 기반으로 세계관 카테고리를 자동 추천합니다">
                                     🔄 세계관 추천 채우기
                                 </button>
                                 <button id="db_save_cats_btn" type="button" class="menu_button dm-btn-primary">
@@ -489,7 +492,7 @@ function renderBoardList(board, categories) {
                         <span class="db-cmt-badge">(${cmtCount})</span>
                     </div>
                     <span class="db-col-sep">|</span>
-                    <span class="db-col-author">${formatAuthorHtml(p.author, p.isChar, p.isUser, board.charFixedNick)}</span>
+                    <span class="db-col-author">${formatAuthorHtml(p.author, p.isChar, p.isUser, board.charFixedNick, false, p.isNpcCameo)}</span>
                     <span class="db-col-sep">|</span>
                     <span class="db-col-views">${Number(p.views) || 0}회</span>
                     <span class="db-col-sep">|</span>
@@ -540,7 +543,7 @@ function renderPostDetail(board, categories) {
                     <h3 class="db-detail-title">${escapeHtml(post.title)}</h3>
                 </div>
                 <div class="db-detail-meta">
-                    <span>글쓴이: ${formatAuthorHtml(post.author, post.isChar, post.isUser, board.charFixedNick)}</span>
+                    <span>글쓴이: ${formatAuthorHtml(post.author, post.isChar, post.isUser, board.charFixedNick, false, post.isNpcCameo)}</span>
                     <span>작성: ${escapeHtml(postTimeLabel)}</span>
                     <span>조회 ${Number(post.views) || 0}회</span>
                     <span>공감 ♥️${Number(post.likes) || 0}</span>
@@ -570,7 +573,7 @@ function renderPostDetail(board, categories) {
                     return `
                     <div class="db-comment-item ${c.isUser ? 'is-user-cmt' : ''} ${isCharCmt ? 'is-char-cmt' : ''} ${isOpCmt ? 'is-op-cmt' : ''}">
                         <div class="db-comment-meta">
-                            ${formatAuthorHtml(c.author, c.isChar, c.isUser, board.charFixedNick, isOpCmt)}
+                            ${formatAuthorHtml(c.author, c.isChar, c.isUser, board.charFixedNick, isOpCmt, c.isNpcCameo)}
                             <span class="dm-muted-small">${escapeHtml(formatCommentTime(c.createdAt, post, batchSeq))}</span>
                         </div>
                         <div class="db-comment-text">${escapeHtml(c.text)}</div>

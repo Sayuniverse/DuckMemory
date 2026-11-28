@@ -526,7 +526,11 @@ export async function processSummarizerDuckyOutput(payload, expectedChatKey) {
     const now = Date.now();
     let resolvedCount = 0;
 
-    // 1. 기존 감정 해소(Resolution) 처리 -> is_resolved: true & 자동 비활성화(is_active: false)
+    const [startIdx, endIdx] = Array.isArray(payload.msgRange)
+        ? [Number(payload.msgRange[0]) || 0, Number(payload.msgRange[1]) || 0]
+        : [0, 0];
+
+    // 1. 기존 감정 해소(Resolution) 처리 -> is_resolved: true & 자동 비활성화(is_active: false) + 해소 유발 구간 기록(삭제 시 복원용)
     const resolvedSet = new Set(
         (Array.isArray(payload.resolvedEmotionIds) ? payload.resolvedEmotionIds : [])
             .map((id) => String(id || '').trim())
@@ -538,6 +542,7 @@ export async function processSummarizerDuckyOutput(payload, expectedChatKey) {
                 emo.is_resolved = true;
                 emo.is_active = false;
                 emo.resolved_at_turn = currentTurn;
+                emo.resolved_by_range = [startIdx, endIdx];
                 emo.updatedAt = now;
                 resolvedCount++;
             }
@@ -552,10 +557,6 @@ export async function processSummarizerDuckyOutput(payload, expectedChatKey) {
         }
         return { added: [], resolvedCount, saturatedCount: 0 };
     }
-
-    const [startIdx, endIdx] = Array.isArray(payload.msgRange)
-        ? [Number(payload.msgRange[0]) || 0, Number(payload.msgRange[1]) || 0]
-        : [0, 0];
 
     // 동일 구간 재요약 시 기존 동일 구간 감정 교체
     store.ducky = store.ducky.filter(
@@ -727,7 +728,11 @@ export async function syncDuckyTurnDecay(chatOverride) {
     for (const emo of store.ducky) {
         if (!emo) continue;
 
-        if (typeof emo.last_processed_turn === 'number' && currentTurn < emo.last_processed_turn) {
+        if (typeof emo.registered_turn === 'number' && currentTurn < emo.registered_turn) {
+            emo.registered_turn = currentTurn;
+            emo.last_processed_turn = currentTurn;
+            touched = true;
+        } else if (typeof emo.last_processed_turn === 'number' && currentTurn < emo.last_processed_turn) {
             emo.last_processed_turn = Math.max(emo.registered_turn ?? 0, currentTurn);
             touched = true;
         }
@@ -983,13 +988,17 @@ export async function deleteDuckyEmotion(id) {
  * @param {number} [topLimit=3]
  * @returns {{ blockText: string, coreIds: Set<string>, items: any[] }}
  */
-export function selectCoreEmotionalImprints(topLimit = 3) {
+export function selectCoreEmotionalImprints(topLimit = 3, maxValidMsgIndex = Infinity) {
     const store = getChatStore();
     if (!store || !Array.isArray(store.ducky) || store.ducky.length === 0) {
         return { blockText: '', coreIds: new Set(), items: [] };
     }
 
-    const activeList = store.ducky.filter((e) => e && e.is_active && !e.is_resolved);
+    const activeList = store.ducky.filter((e) => {
+        if (!e || !e.is_active || e.is_resolved || e.stale) return false;
+        if (Array.isArray(e.msgRange) && Number(e.msgRange[1]) > maxValidMsgIndex) return false;
+        return true;
+    });
     if (activeList.length === 0) {
         return { blockText: '', coreIds: new Set(), items: [] };
     }

@@ -11,6 +11,11 @@
  * - 우측 원클릭 이모지 액션 버튼 5종: 📌 고정, ✅ 해소, 👁️ 활성/비활성, ✏️ 수정(자동 재임베딩 · 수명 재계산 · summary_ko 초기화), 🗑️ 삭제
  */
 
+import { getDuckLoreStore } from './duckLoreManager.js';
+import {
+    buildAnchorSuggestionBannerHtml,
+    handleAnchorSuggestionBannerClick,
+} from './duckLoreUI.js';
 import {
     countCompletedDialogueTurns,
     deleteDuckyEmotion,
@@ -220,6 +225,11 @@ export function bindDuckyUIEvents() {
 
     // 11. 감정 카드 액션 위임 (🌐 번역, 원문 토글, 📌, ✅, 👁️, ✏️, 🗑️)
     document.getElementById('dm_ducky_list')?.addEventListener('click', handleDuckyCardAction);
+
+    // 12. 큰 관계 변화 시 말투 앵커(personaAnchor) 갱신 추천 배너 위임
+    document.getElementById('dm_ducky_anchor_suggest_banner')?.addEventListener('click', (e) => {
+        handleAnchorSuggestionBannerClick(e);
+    });
 }
 
 /**
@@ -413,6 +423,15 @@ export function renderDuckyTab() {
     if (metricActive) metricActive.textContent = String(activeEmotions.length);
     if (metricTotal) metricTotal.textContent = String(allEmotions.length);
     if (metricTurn) metricTurn.textContent = `${currentTurn}대화`;
+
+    // 0-A. 큰 관계 변화 감지 시 personaAnchor 갱신 추천 배너 노출
+    const anchorBannerEl = document.getElementById('dm_ducky_anchor_suggest_banner');
+    if (anchorBannerEl) {
+        const lore = getDuckLoreStore();
+        const bannerHtml = buildAnchorSuggestionBannerHtml(lore);
+        anchorBannerEl.innerHTML = bannerHtml;
+        anchorBannerEl.classList.toggle('dm-hidden', !bannerHtml);
+    }
 
     // 0. 상단 [🌐 미번역 일괄 번역 (N건)] 버튼: 미번역 항목이 1개 이상일 때만 노출
     const batchTranslateBtn = document.getElementById('dm_ducky_batch_translate_btn');

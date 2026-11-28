@@ -96,9 +96,14 @@ export function sanitizeSettings(raw = {}) {
 
     merged.scanForWorldInfo = Boolean(merged.scanForWorldInfo);
 
-    // World Info & DuckBoard 커뮤니티 설정 유효성 검사
+    // World Info & DuckBoard 커뮤니티 설정 유효성 검사 (연결 프로필 2원화 및 Temp 0.95 기본 강제 분리)
     merged.useWorldInfo = Boolean(merged.useWorldInfo);
     merged.duckBoardEnabled = Boolean(merged.duckBoardEnabled);
+    merged.duckBoardProfileId = String(merged.duckBoardProfileId ?? '').trim();
+    merged.duckBoardForceTemperature =
+        raw?.duckBoardForceTemperature !== undefined
+            ? Boolean(raw.duckBoardForceTemperature)
+            : DEFAULT_SETTINGS.duckBoardForceTemperature;
     merged.duckBoardAutoGenerateOnSummary =
         raw?.duckBoardAutoGenerateOnSummary !== undefined
             ? Boolean(raw.duckBoardAutoGenerateOnSummary)
@@ -116,6 +121,9 @@ export function sanitizeSettings(raw = {}) {
     );
     merged.duckBoardCharAppearRate = Math.round(
         clampNumber(merged.duckBoardCharAppearRate, 0, 100, DEFAULT_SETTINGS.duckBoardCharAppearRate),
+    );
+    merged.duckBoardNpcCameoRate = Math.round(
+        clampNumber(merged.duckBoardNpcCameoRate, 0, 100, DEFAULT_SETTINGS.duckBoardNpcCameoRate),
     );
     merged.duckBoardRumorInjectEnabled = Boolean(merged.duckBoardRumorInjectEnabled);
 

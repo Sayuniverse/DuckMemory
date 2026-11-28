@@ -1544,3 +1544,179 @@
     padding-top: 6px;
     border-top: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.1));
 }
+
+
+/* ==================== 📖 세계관 수첩 (DuckLore) 다크모드 UI ==================== */
+.dm-anchor-suggest-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    margin-bottom: 10px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, rgba(251, 191, 36, 0.14), rgba(56, 189, 248, 0.12));
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    border-left: 4px solid #fbbf24;
+    color: #fef3c7;
+}
+
+.dm-anchor-suggest-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 0.9em;
+    line-height: 1.45;
+}
+
+.dm-lore-subtabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: 8px 0;
+}
+
+.dm-lore-sections-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.dm-lore-card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.dm-lore-filter-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.dm-lore-card {
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    border-left: 4px solid #38bdf8;
+    border-radius: 9px;
+    background: rgba(15, 23, 42, 0.42);
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: opacity 0.15s, border-color 0.15s;
+}
+
+.dm-lore-npc-card {
+    border-left-color: #38bdf8;
+}
+
+.dm-lore-perm-card {
+    border-left-color: #f59e0b;
+    background: rgba(245, 158, 11, 0.06);
+}
+
+.dm-lore-plot-card.dm-plot-cat-promise {
+    border-left-color: #34d399;
+    background: rgba(52, 211, 153, 0.06);
+}
+
+.dm-lore-plot-card.dm-plot-cat-foreshadow {
+    border-left-color: #a855f7;
+    background: rgba(168, 85, 247, 0.07);
+}
+
+.dm-lore-plot-card.dm-plot-cat-crisis {
+    border-left-color: #ef4444;
+    background: rgba(239, 68, 68, 0.07);
+}
+
+.dm-lore-card.is-inactive {
+    opacity: 0.55;
+    border-left-color: #6b7280 !important;
+    background: rgba(107, 114, 128, 0.07) !important;
+}
+
+.dm-lore-npc-name {
+    color: #f8fafc;
+    font-size: 0.96em;
+}
+
+.dm-lore-nick-badge {
+    background: rgba(99, 102, 241, 0.18);
+    border: 1px solid rgba(129, 140, 248, 0.45);
+    color: #c7d2fe;
+}
+
+.dm-lore-npc-body {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.9em;
+    line-height: 1.45;
+}
+
+.dm-lore-line strong {
+    color: #94a3b8;
+    margin-right: 4px;
+}
+
+.dm-lore-orig-row {
+    display: flex;
+    justify-content: flex-end;
+}
+
+.dm-lore-cat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 0.82em;
+    font-weight: 700;
+}
+
+.dm-lore-cat-pill.dm-plot-cat-promise {
+    background: rgba(52, 211, 153, 0.16);
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    color: #6ee7b7;
+}
+
+.dm-lore-cat-pill.dm-plot-cat-foreshadow {
+    background: rgba(168, 85, 247, 0.16);
+    border: 1px solid rgba(168, 85, 247, 0.45);
+    color: #d8b4fe;
+}
+
+.dm-lore-cat-pill.dm-plot-cat-crisis {
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+}
+
+.dm-lore-track-btn,
+.dm-lore-chip-btn {
+    padding: 2px 8px !important;
+    font-size: 0.78em !important;
+    white-space: nowrap;
+}
+
+.dm-lore-track-btn.is-tracked {
+    background: rgba(56, 189, 248, 0.24) !important;
+    border-color: rgba(56, 189, 248, 0.65) !important;
+    color: #bae6fd !important;
+}
+
+.dm-lore-chip-btn.is-locked {
+    background: rgba(245, 158, 11, 0.22) !important;
+    border-color: rgba(245, 158, 11, 0.6) !important;
+    color: #fde68a !important;
+}
+
+.dm-lore-chip-btn.is-resolved {
+    background: rgba(52, 211, 153, 0.22) !important;
+    border-color: rgba(52, 211, 153, 0.6) !important;
+    color: #a7f3d0 !important;
+}

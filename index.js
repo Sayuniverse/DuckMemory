@@ -12,6 +12,7 @@ import {
     syncDuckBoardWandButton,
 } from './src/duckBoardUI.js';
 import { syncDuckyTurnDecay } from './src/duckyManager.js';
+import { resetDuckLoreUIOnChatSwitch } from './src/duckLoreUI.js';
 import { resetDuckyUIOnChatSwitch } from './src/duckyUI.js';
 import { clearInjectedPrompts, injectMemoriesBeforeGeneration } from './src/injector.js';
 import {
@@ -20,8 +21,8 @@ import {
     syncOnMessageMutated,
 } from './src/memoryManager.js';
 import { getSettings } from './src/settings.js';
-import { getEventSource, getEventTypes, isOneToOneChat } from './src/stBridge.js';
-import { resetQueueForChatSwitch } from './src/summarizer.js';
+import { getEventSource, getEventTypes, getSTContext, isOneToOneChat } from './src/stBridge.js';
+import { pruneQueueOnMessageDeleted, resetQueueForChatSwitch } from './src/summarizer.js';
 import { evaluateAutoTrigger } from './src/trigger.js';
 import { mountUI, mountWandMenuButton, refreshAllUI } from './src/ui.js';
 
@@ -94,12 +95,14 @@ function registerSillyTavernEvents() {
         });
     }
 
-    // 2. 메시지 삭제 동기화 (DuckMemory 기억 구간 + DuckBoard lastGeneratedMsgId 동기화)
+    // 2. 메시지 삭제 동기화 (진행 중 큐 취소 + 기억/상태시트/Ducky/DuckBoard 롤백 + 기존 등록 프롬프트 즉시 초기화)
     if (eventTypes.MESSAGE_DELETED) {
         eventSource.on(eventTypes.MESSAGE_DELETED, async (deletedArg) => {
             if (!isOneToOneChat()) return;
             try {
+                pruneQueueOnMessageDeleted(getSTContext()?.chat?.length);
                 await syncOnMessageDeleted(deletedArg);
+                clearInjectedPrompts();
                 refreshDuckBoardUI();
                 refreshAllUI();
             } catch (err) {
@@ -141,6 +144,7 @@ function registerSillyTavernEvents() {
         eventSource.on(eventTypes.CHAT_CHANGED, () => {
             resetQueueForChatSwitch();
             resetDuckyUIOnChatSwitch();
+            resetDuckLoreUIOnChatSwitch();
             clearInjectedPrompts();
             if (isOneToOneChat()) {
                 getChatStore();

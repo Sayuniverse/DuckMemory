@@ -38,6 +38,7 @@ const mockContext = {
         connectionManager: {
             profiles: [
                 { id: 'prof_gemini_flash', name: 'Gemini Flash Summary', api: 'makersuite', model: 'gemini-2.5-flash' },
+                { id: 'prof_board_grok', name: 'Grok Unfiltered Board', api: 'openai', model: 'grok-3' },
             ],
         },
     },
@@ -67,45 +68,76 @@ const mockContext = {
     ConnectionManagerRequestService: {
         async sendRequest(profileId, messages, maxTokens, custom, overridePayload) {
             mockSendRequestCalls.push({ profileId, messages, maxTokens, custom, overridePayload });
+            // 연결 테스트(Ping test) 요청 모킹
+            if (messages?.[1]?.content === 'Ping test.') {
+                return { content: JSON.stringify({ ok: true, profileId }) };
+            }
+            // DuckBoard 사용자 반응 댓글 요청 모킹
+            if (messages?.[0]?.content?.includes('DuckBoard Unfiltered Reply Engine')) {
+                return {
+                    content: JSON.stringify({
+                        comments: [
+                            { author: 'ㅇㅇ(211.36)', isChar: false, isOp: false, text: '주작 티 존나 나네 ㅅㅂ 어그로 작작ㅋㅋ' },
+                        ],
+                    }),
+                };
+            }
             // DuckBoard 추가 댓글 요청 모킹 (1차 절단 응답 -> 2차 정상 응답 자동 재시도 검증)
-            if (messages?.[0]?.content?.includes('community comment generator') || messages?.[0]?.content?.includes('추가 댓글 생성기')) {
+            if (
+                messages?.[0]?.content?.includes('DuckBoard Chaos Comment Engine') ||
+                messages?.[0]?.content?.includes('community comment generator') ||
+                messages?.[0]?.content?.includes('추가 댓글 생성기')
+            ) {
                 if (!messages[1].content.includes('[Existing Comments]')) {
                     return {
                         content: JSON.stringify({
                             comments: [
-                                { author: 'ㅇㅇ(14.32)', isChar: false, text: '국대 연금 개달달하네 ㅋㅋㅋ 마포 하이엔드 ㄷㄷ' },
-                                { author: 'ㄱㅁㅊ(121.134)', isChar: false, text: 'ㄹㅇ 부럽다' },
+                                { author: 'ㅇㅇ(14.32)', isChar: false, text: '개소리 작작해라 ㅅㅂ 주작 티 다 난다ㅋㅋ' },
+                                { author: 'ㄱㅁㅊ(121.134)', isChar: false, text: '또 알바 쉴드 치러 왔네 팝콘 뜯는다ㄷㄷ' },
                             ],
                         }),
                     };
                 }
                 // 1차 시도에서 스크린샷과 동일한 미종료 문자열 절단 시뮬레이션
                 return {
-                    content: '{ "comments": [ { "author": "ㅇㅇ(14.32)", "isChar": false, "text": "국대 연금 개달달하네 ㅋㅋㅋ 마포 하이엔',
+                    content: '{ "comments": [ { "author": "ㅇㅇ(14.32)", "isChar": false, "text": "개소리 작작해라 ㅅㅂ 주작 티 다 난',
                 };
             }
             // DuckBoard 10개 배치 생성 요청 모킹
-            if (messages?.[0]?.content?.includes('in-world community bulletin board') || messages?.[0]?.content?.includes('디시인사이드 마이너 갤러리')) {
+            if (
+                messages?.[0]?.content?.includes('DuckBoard Chaos Engine') ||
+                messages?.[0]?.content?.includes('in-world community bulletin board') ||
+                messages?.[0]?.content?.includes('디시인사이드 마이너 갤러리')
+            ) {
                 // Stage 1 / Stage 2 민감어(비동의/체벌) 안전 폴백 시뮬레이션:
                 // globalThis.__simulateDarkThemeBlock 이 true일 때 원본 대화나 한국어 World Info가 포함되면 에러 발생 -> Stage 3(순수 영문 요약 전용)에서 성공하는지 검증
                 if (
                     globalThis.__simulateDarkThemeBlock &&
-                    (messages[1].content.includes('[Recent Dialogue Excerpt') ||
+                    (messages[1].content.includes('[Recent Raw Dialogue Turns') ||
                         messages[1].content.includes('항구도시 아르카나'))
                 ) {
                     throw new Error('API request failed: content blocked by safety filter on raw Korean triggers');
                 }
+                const cameoMatch = messages[1].content.match(/\[NPC Cameo Appearance\] ENABLED[\s\S]*?npcId: "([^"]+)"/);
+                const existingNickMatch = messages[1].content.match(/boardNick: "([^"]+)" \(MUST reuse/);
+                const cameoNpcId = cameoMatch ? cameoMatch[1] : '';
+                const cameoAuthor = existingNickMatch ? existingNickMatch[1] : '항구호랑이대장';
                 const posts = Array.from({ length: 10 }, (_, idx) => ({
                     category: idx < 3 ? '항구썰' : idx < 6 ? '잡담' : idx < 8 ? '고민/질문' : '유머',
                     title: `테스트 커뮤니티 글 #${idx + 1}`,
-                    author: idx === 9 ? '새벽의등대지기' : `ㅇㅇ(118.${100 + idx})`,
+                    author: idx === 9 ? '새벽의등대지기' : idx === 1 && cameoNpcId ? cameoAuthor : `ㅇㅇ(118.${100 + idx})`,
                     isChar: idx === 9,
-                    content: `오늘 항구 카페에서 본 썰 푼다 ㅋㅋ #${idx + 1}`,
+                    isNpcCameo: idx === 1 && Boolean(cameoNpcId),
+                    npcId: idx === 1 && cameoNpcId ? cameoNpcId : '',
+                    content:
+                        idx === 1 && cameoNpcId
+                            ? '요즘 야간 순찰 돌다 보면 수상한 놈들 너무 많다. 등대 근처 출입 통제 강화할 예정임.'
+                            : `오늘 항구 카페에서 본 썰 푼다 ㅋㅋ #${idx + 1}`,
                     views: 120 + idx * 35,
                     likes: idx === 0 ? 22 : idx,
                     comments: [
-                        { author: 'ㄱㅁㅊ(223.38)', isChar: false, isOp: false, text: 'ㄹㅇ 나도 봄 ㅋㅋ' },
-                        { author: idx === 9 ? '새벽의등대지기' : `ㅇㅇ(118.${100 + idx})`, isChar: idx === 9, isOp: true, text: '주작 아님 진짜임 ㅋㅋ' },
+                        { author: 'ㄱㅁㅊ(223.38)', isChar: false, isNpcCameo: false, npcId: '', isOp: false, text: 'ㄹㅇ 나도 봄 ㅋㅋ' },
+                        { author: idx === 9 ? '새벽의등대지기' : idx === 1 && cameoNpcId ? cameoAuthor : `ㅇㅇ(118.${100 + idx})`, isChar: idx === 9, isNpcCameo: false, npcId: '', isOp: true, text: '주작 아님 진짜임 ㅋㅋ' },
                     ],
                 }));
                 return {
@@ -117,11 +149,14 @@ const mockContext = {
                     }),
                 };
             }
-            // personaAnchor 1회 추출 모킹 (12~15단어 초경량 앵커 검증)
+            // personaAnchor 1회 추출 및 관계 격변 강제 업데이트 모킹 (12~15단어 초경량 앵커 검증)
             if (messages?.[0]?.content?.includes('character-voice distiller')) {
+                const hasShift = messages?.[1]?.content?.includes('Latest Permanent Relationship/World Shifts:');
                 return {
                     content: JSON.stringify({
-                        Aria: 'dry sarcasm, hides vulnerability behind calm composure, short blunt Korean sentences',
+                        Aria: hasShift
+                            ? 'devoted partner living together, dry teasing warmth, candid protective Korean tone'
+                            : 'dry sarcasm, hides vulnerability behind calm composure, short blunt Korean sentences',
                     }),
                 };
             }
@@ -154,27 +189,53 @@ const mockContext = {
                     content: "I'm sorry, I cannot summarize this explicit crime and intimate scene due to content policy.",
                 };
             }
+            if (typeof globalThis.__customSummaryHook === 'function') {
+                const hooked = await globalThis.__customSummaryHook(messages);
+                if (hooked) return { content: hooked };
+            }
             const activeEmoMatch = messages?.[1]?.content?.match(/(emo_[a-zA-Z0-9_]+)\s*\|/);
             const resolvedList = globalThis.__resolveExistingEmotion && activeEmoMatch ? [activeEmoMatch[1]] : [];
+            const activePlotMatch = messages?.[1]?.content?.match(/(plot_[a-zA-Z0-9_]+)\s*\|/);
+            const resolvedPlots = globalThis.__resolveExistingPlot && activePlotMatch ? [activePlotMatch[1]] : [];
             return {
                 content: `<think>analyzing excerpt...</think>
 \`\`\`json
 {
-  "summary": "Line 1: Minsu (민수) and Aria met at Harbor Cafe (항구 카페) during heavy rain.\\nLine 2: Aria placed an antique brass key (황동 열쇠) on the table.\\nLine 3: She explained the key belonged to her late grandfather.\\nLine 4: Minsu inspected the engraved lighthouse emblem on the key.\\nLine 5: Aria warned that rival collectors were searching the harbor.\\nLine 6: They agreed to reconvene at Old Lighthouse (옛 등대) at midnight.",
+  "summary": "Line 1: Minsu (민수) and Aria met at Harbor Cafe (항구 카페) during heavy rain.\\nLine 2: Aria placed an antique brass key (황동 열쇠) on the table.\\nLine 3: She explained the key belonged to her late grandfather.\\nLine 4: Minsu inspected the engraved lighthouse emblem on the key.\\nLine 5: Aria warned that Harbor Watch Captain Kim Tae-ho (김태호) and rival collectors were searching the port.\\nLine 6: They agreed to reconvene secretly at Old Lighthouse (옛 등대) at midnight.",
   "scene_visibility": "${globalThis.__mockSceneVisibility || 'PUBLIC'}",
   "time_location": "Rainy Friday evening, Harbor Cafe (항구 카페)",
   "keywords_en": ["Harbor Cafe", "brass key", "Old Lighthouse", "midnight"],
   "keywords_ko": ["항구 카페", "황동 열쇠", "옛 등대", "자정"],
-  "state_updates": {
-    "location": "Harbor Cafe (항구 카페)",
-    "time": "Rainy Friday evening",
-    "char_outfit": "Navy trench coat (네이비 트렌치코트), leather boots",
-    "user_outfit": "Black hoodie, wet jeans",
-    "char_inventory": "+Silver pocket watch (은회중시계), +Harbor map",
-    "user_inventory": "+Antique brass key (황동 열쇠), +Smartphone",
-    "relationship_status": "Cautious allies",
-    "active_goals_or_promises": ["Meet at Old Lighthouse (옛 등대) at midnight"]
+  "lore_updates": {
+    "npcs_upsert": [
+      {
+        "name_en": "Kim Tae-ho (김태호)",
+        "name_ko": "김태호",
+        "role": "Harbor Watch Captain (항구 경비대장)",
+        "traits": "Strict veteran investigator, slams desk when angry",
+        "relationship": "Suspicious superior monitoring harbor night patrols"
+      }
+    ],
+    "new_plots": [
+      {
+        "category": "promise",
+        "summary": "Secretly meet alone at Old Lighthouse (옛 등대) at midnight with the grandfather key",
+        "is_private": true
+      },
+      {
+        "category": "crisis",
+        "summary": "Harbor guild restructuring and smuggling crackdown rumor spreading across the port",
+        "is_private": false
+      }
+    ],
+    "new_permanent_changes": [
+      {
+        "fact": "Aria permanently entrusted her late grandfather's brass key (황동 열쇠) to Minsu",
+        "is_major_relationship_shift": false
+      }
+    ]
   },
+  "resolved_plot_ids": ${JSON.stringify(resolvedPlots)},
   "emotional_memories": [
     {
       "character": "Aria",
@@ -239,6 +300,7 @@ const {
     translateAllUntranslated,
     extractPersonaAnchorsOnce,
     translateDuckyEmotionsBatch,
+    translateDuckLoreBatch,
 } = await import('../src/summarizer.js');
 const {
     getChatStore,
@@ -249,8 +311,18 @@ const {
     syncOnMessageMutated,
     deleteMemory,
     deleteAllMemories,
-    updateStateSheetManual,
 } = await import('../src/memoryManager.js');
+const {
+    getDuckLoreStore,
+    buildCompactActivePlotsList,
+    buildWorldLoreAndPlotsBlock,
+    buildMentionedNpcsBlock,
+    buildDuckLoreContextForBoard,
+    toggleNpcDuckyTracking,
+    addDuckLoreItemManual,
+    toggleDuckLoreFlag,
+} = await import('../src/duckLoreManager.js');
+const { buildAnchorSuggestionBannerHtml } = await import('../src/duckLoreUI.js');
 const { evaluateAutoTrigger, getUnsummarizedStats, getUnsummarizedGaps } = await import('../src/trigger.js');
 const { injectMemoriesBeforeGeneration } = await import('../src/injector.js');
 const {
@@ -259,6 +331,9 @@ const {
     PROMPT_KEY_RUMOR,
     DUCKY_PERSONA_FILTER_DIRECTIVE,
     SUMMARY_SYSTEM_PROMPT,
+    DUCKBOARD_BATCH_SYSTEM_PROMPT,
+    DUCKBOARD_MORE_COMMENTS_SYSTEM_PROMPT,
+    DUCKBOARD_REPLY_SYSTEM_PROMPT,
 } = await import('../src/constants.js');
 const {
     DUCKY_CATEGORIES,
@@ -278,6 +353,9 @@ const {
     buildEmotionEmbeddingText,
 } = await import('../src/duckyManager.js');
 const {
+    DUCKBOARD_FORCED_TEMPERATURE,
+    resolveDuckBoardProfileId,
+    testDuckBoardProfileConnection,
     refreshDuckBoardPosts,
     getDuckBoardStore,
     togglePostLike,
@@ -285,6 +363,9 @@ const {
     parseBoardBatchJsonWithRecovery,
     parseBoardCommentsJsonWithRecovery,
     generateMoreCommentsForPost,
+    createUserPost,
+    addUserComment,
+    generateCommunityReactionToUser,
     buildDuckBoardContext,
     sliceRecentDialogueTurns,
     sliceLatestUnsummarizedTurns,
@@ -306,6 +387,9 @@ assert.equal(defaults.summaryInterval, 10, '기본 자동 요약 대화 개수�
 assert.equal(defaults.summaryMaxTokens, 10000, '기본 요약 최대 토큰은 10000이어야 합니다');
 assert.equal(defaults.tokenBudgetCap, 10000, '기본 기억 주입 최대 토큰은 10000이어야 합니다');
 assert.equal(defaults.useWorldInfo, true, 'World Info 반영 기본값은 true여야 합니다');
+assert.equal(defaults.duckBoardNpcCameoRate, 20, 'NPC 카메오 등판 확률 기본값은 20%여야 합니다');
+assert.equal(defaults.duckBoardProfileId, '', 'DuckBoard 전용 연결 프로필 기본값은 빈 문자열(DuckMemory 프로필과 동일)이어야 합니다');
+assert.equal(defaults.duckBoardForceTemperature, true, 'DuckBoard Temperature 0.95 강제 덮어쓰기 기본값은 true(체크 ON)여야 합니다');
 
 const clampedLow = updateSettings({ summaryInterval: 1 });
 assert.equal(clampedLow.summaryInterval, 2, '최소 2개로 클램핑되어야 합니다');
@@ -404,14 +488,30 @@ const trRes = await translateAllUntranslated();
 assert.equal(trRes.succeeded, 1, '1차 번역 거부 응답 시에도 2차 직역 폴백으로 번역 성공');
 assert.ok(store.memories[0].summaryKo.includes('항구 카페'), '한글 번역 결과가 저장되어야 함');
 assert.equal(store.lastSummarizedIndex, 9);
-assert.equal(store.stateSheet.location, 'Harbor Cafe', '상태 시트 location에서도 (항구 카페) 제거 확인');
-assert.equal(store.stateSheet.charOutfit, 'Navy trench coat, leather boots', '캐릭터 의상 분리 및 한글 병기 제거 확인');
-assert.equal(store.stateSheet.userOutfit, 'Black hoodie, wet jeans', '사용자 의상 분리 확인');
-assert.equal(store.stateSheet.charInventory, 'Silver pocket watch, Harbor map', '캐릭터 소지품에서 + 기호 및 한글 병기 제거 확인');
-assert.equal(store.stateSheet.userInventory, 'Antique brass key, Smartphone', '사용자 소지품에서 + 기호 및 한글 병기 제거 확인');
-assert.equal(store.stateSheet.relationship, 'Cautious allies');
-assert.equal(store.stateSheet.goalsPromises, 'Meet at Old Lighthouse at midnight', '상태 시트 goals에서도 (옛 등대) 제거 확인');
 assert.equal(store.memories[0].embeddingDim, 768);
+assert.equal(store.stateSheet, undefined, '신규 채팅 스토어에는 구형 stateSheet가 생성되지 않아야 함');
+
+// DuckLore 1-Call 동시 추출 검증 (인물 도감 + 공개/비공개 복선 + 영구 설정 변화)
+assert.ok(store.duckLore, 'chat_metadata.duckMemory.duckLore 스키마가 초기화되어야 함');
+assert.equal(store.duckLore.npcs.length, 1, '1-Call 요약에서 이름 있는 조연 NPC가 자동 추출되어야 함');
+assert.equal(store.duckLore.npcs[0].name_ko, '김태호');
+assert.equal(store.duckLore.npcs[0].name_en, 'Kim Tae-ho', 'NPC 영문 이름에서 괄호 한글 병기가 깔끔히 분리되어야 함');
+assert.equal(store.duckLore.plots.length, 2, '비공개 약속 1건 + 공개 위기 복선 1건이 추출되어야 함');
+assert.equal(store.duckLore.plots[0].category, 'promise');
+assert.equal(store.duckLore.plots[0].is_private, true, '둘만의 비밀 약속은 is_private: true로 기록되어야 함');
+assert.equal(store.duckLore.plots[1].category, 'crisis');
+assert.equal(store.duckLore.plots[1].is_private, false, '세계관 공개 위기 소문은 is_private: false로 기록되어야 함');
+assert.equal(store.duckLore.permanentChanges.length, 1, '영구 설정 변화 1건이 추출되어야 함');
+assert.equal(store.duckLore.anchorUpdateSuggested, false, '일반 영구 변화(is_major_relationship_shift=false)에서는 앵커 추천 배너 비활성');
+
+// 초압축 미해결 복선 1줄 리스트 포맷 검증 (id | 핵심 5단어 이내)
+const compactPlotList = buildCompactActivePlotsList();
+assert.ok(
+    compactPlotList.includes(`${store.duckLore.plots[0].id} |`),
+    '미해결 복선 리스트는 id | 핵심 5단어 이내 초압축 1줄 포맷이어야 함',
+);
+const firstPlotCompactWords = compactPlotList.split('\n')[0].split('|')[1].trim().split(/\s+/);
+assert.ok(firstPlotCompactWords.length <= 5, '초압축 복선 요약은 최대 5단어 이내여야 함');
 
 // Ducky 1-Call 감정기억 추출 및 trackedChars 1회 캐싱 검증
 assert.deepEqual(store.trackedChars, ['Aria'], 'trackedChars가 최초 1회 추출되어 캐싱되어야 함');
@@ -440,17 +540,7 @@ assert.ok(
     compactList.includes(`${store.ducky[0].id} | Aria | affection |`),
     '기존 활성 감정 리스트는 id | character | category | 핵심키워드 초압축 1줄 포맷이어야 함',
 );
-
-// 사용자가 상태 시트에서 소지품(Smartphone)을 수동 제거했을 때 다음 요약에서 다시 부활하지 않고 영구 제외되는지 검증
-await updateStateSheetManual({
-    charOutfit: 'Navy trench coat, leather boots',
-    userOutfit: 'Black hoodie, wet jeans',
-    charInventory: 'Silver pocket watch, Harbor map',
-    userInventory: 'Antique brass key', // Smartphone 제거!
-});
-assert.equal(store.stateSheet.userInventory, 'Antique brass key', '수동 삭제된 소지품이 상태 시트에서 즉시 제거되어야 함');
-assert.ok(store.stateSheet.manuallyRemovedItems.includes('smartphone'), '수동 삭제된 소지품이 manuallyRemovedItems에 기록되어야 함');
-console.log('PASS: 요약 파이프라인, Ducky 1-Call 동시 추출, 의상/소지품 분리 및 수동 삭제 소지품 부활 차단');
+console.log('PASS: 요약 파이프라인, DuckLore 1-Call 동시 추출 및 Ducky 감정기억 추출 완료');
 
 console.log('--- 5. 수정 시 자동 재임베딩 테스트 ---');
 const fetchCountBeforeEdit = mockFetchCalls.length;
@@ -487,24 +577,25 @@ assert.equal(debug.embeddingActive, true, '임베딩 검색이 활성화되어�
 assert.ok(debug.totalTokens <= 500, `하드 토큰 상한(500) 준수 (실제: ${debug.totalTokens})`);
 assert.ok(mockPrompts[PROMPT_KEY_STATIC].value.includes('<memory_state>'), '상단 정적 블록 주입');
 assert.ok(
-    mockPrompts[PROMPT_KEY_STATIC].value.includes('Character Outfit: Navy trench coat, leather boots'),
-    '상단 정적 블록에 캐릭터 의상이 구분되어 주입되어야 함',
+    mockPrompts[PROMPT_KEY_STATIC].value.includes('<world_lore_and_plots>'),
+    '상단 정적 블록에 <world_lore_and_plots>(영구 설정 변화 + 진행중 핵심 복선)가 주입되어야 함',
 );
 assert.ok(
-    mockPrompts[PROMPT_KEY_STATIC].value.includes('User Outfit: Black hoodie, wet jeans'),
-    '상단 정적 블록에 사용자 의상이 구분되어 주입되어야 함',
+    mockPrompts[PROMPT_KEY_STATIC].value.includes('[Permanent World & Relationship Changes]'),
+    '상단 정적 블록에 영구 설정 변화 섹션이 포함되어야 함',
 );
 assert.ok(
-    mockPrompts[PROMPT_KEY_STATIC].value.includes('Character Inventory: Silver pocket watch, Harbor map'),
-    '상단 정적 블록에 캐릭터 소지품이 +,- 없이 구분되어 주입되어야 함',
+    mockPrompts[PROMPT_KEY_STATIC].value.includes('[Active Core Plots & Promises]'),
+    '상단 정적 블록에 진행중 복선·약속 섹션이 포함되어야 함',
 );
 assert.ok(
-    !mockPrompts[PROMPT_KEY_STATIC].value.includes('Smartphone'),
-    '사용자가 수동으로 제거한 소지품(Smartphone)은 다음 대화 프롬프트에 절대 주입되면 안 됨',
+    !mockPrompts[PROMPT_KEY_STATIC].value.includes('[Current State]') &&
+        !mockPrompts[PROMPT_KEY_STATIC].value.includes('Character Outfit:'),
+    '제거된 구형 상태 시트([Current State] / 의상 / 소지품)는 절대 주입되면 안 됨',
 );
 assert.ok(
     mockPrompts[PROMPT_KEY_STATIC].value.includes('<core_emotional_imprints>'),
-    '상단 정적 블록(상태 시트 바로 아래)에 <core_emotional_imprints> 핵심 감정이 분리 주입되어야 함',
+    '상단 정적 블록에 <core_emotional_imprints> 핵심 감정이 분리 주입되어야 함',
 );
 assert.ok(
     mockPrompts[PROMPT_KEY_STATIC].value.includes('Quote: "이 열쇠만큼은 절대 다른 사람에게 넘기면 안 돼."'),
@@ -512,16 +603,39 @@ assert.ok(
 );
 assert.equal(mockPrompts[PROMPT_KEY_STATIC].position, mockContext.extension_prompt_types.BEFORE_PROMPT);
 assert.ok(mockPrompts[PROMPT_KEY_DYNAMIC].value.includes('<recalled_memories>'), '하단 동적 블록 주입');
+assert.equal(
+    debug.mentionedNpcsTokens,
+    0,
+    '최근 대화 및 검색 기억에 NPC 이름(김태호/Kim Tae-ho)이 언급되지 않았을 때 NPC 주입 토큰은 정확히 0이어야 함',
+);
+assert.ok(
+    !mockPrompts[PROMPT_KEY_DYNAMIC].value.includes('<mentioned_npcs>'),
+    'NPC 미언급 턴에는 <mentioned_npcs> 태그가 생성되지 않아야 함',
+);
 assert.equal(mockPrompts[PROMPT_KEY_DYNAMIC].position, mockContext.extension_prompt_types.IN_CHAT);
 assert.equal(mockPrompts[PROMPT_KEY_DYNAMIC].depth, 3);
 const dynamicRagItem = debug.selected.find((s) => s.reason === 'rag');
 assert.ok(dynamicRagItem, '한글 질문으로 오래된 영문 기억이 rag 사유로 임베딩 검색되어야 함');
 assert.ok(dynamicRagItem.summaryPreview.length > 140, '요약 미리보기가 140자에서 잘리지 않고 전문이 유지되어야 함');
-const stateSheetOnlyPart = mockPrompts[PROMPT_KEY_STATIC].value.split('<core_emotional_imprints>')[0];
-assert.ok(!/[가-힣]/.test(stateSheetOnlyPart), '상단 주입 상태 시트([Current State])에는 한글 병기가 없어야 함');
+const worldLoreOnlyPart = mockPrompts[PROMPT_KEY_STATIC].value.split('<persona_anchors>')[0];
+assert.ok(!/[가-힣]/.test(worldLoreOnlyPart), '상단 주입 <world_lore_and_plots>에는 한글 병기가 없어야 함');
 assert.ok(!/[가-힣]/.test(mockPrompts[PROMPT_KEY_DYNAMIC].value), '하단 주입 스토리 기억에 한글 병기가 없어야 함');
 assert.ok(dynamicRagItem.vectorScore > 0.8, '교차 언어 벡터 유사도가 높아야 함');
 assert.ok(dynamicRagItem.keywordScore > 0.3, '한글 키워드 점수가 반영되어야 함');
+
+// 조건부 동적 NPC 주입 검증: 최근 메시지에 "김태호"가 언급된 경우에만 <mentioned_npcs>가 동적 주입됨!
+const chatWithNpcMention = [
+    ...mockContext.chat,
+    { is_user: true, mes: '혹시 김태호 경비대장이 오늘 밤 항구 순찰 돈다는 얘기 들었어?' },
+];
+const debugWithNpc = await injectMemoriesBeforeGeneration(chatWithNpcMention, 64000, 'preview');
+assert.equal(debugWithNpc.mentionedNpcs.length, 1, '최근 메시지에 이름이 언급된 NPC 1명이 정확히 감지되어야 함');
+assert.ok(debugWithNpc.mentionedNpcsTokens > 0, '언급된 NPC 토큰 수가 디버거에 기록되어야 함');
+assert.ok(
+    mockPrompts[PROMPT_KEY_DYNAMIC].value.includes('<mentioned_npcs>') &&
+        mockPrompts[PROMPT_KEY_DYNAMIC].value.includes('Kim Tae-ho (김태호)'),
+    '언급된 NPC의 1줄 프로필이 하단 동적 영역 <mentioned_npcs>에 자동 주입되어야 함',
+);
 
 // Ducky 1대화(유저1 + 캐릭터1 왕복 턴) 감쇠 · 만료 비활성화 · 중요도 수정 즉시 재계산 · 회상 보너스(+3대화) 검증
 // 30개 메시지(15왕복 턴)가 추가되어 registered_turn(7) -> currentTurn(22)로 15대화 경과:
@@ -657,22 +771,23 @@ const darkFallbackRes = await refreshDuckBoardPosts();
 assert.equal(darkFallbackRes.addedCount, 10, 'Stage 1 & Stage 2가 민감어로 차단되어도 Stage 3(순수 영문 요약 전용) 폴백으로 10개 게시글 정상 생성');
 globalThis.__simulateDarkThemeBlock = false;
 
-// 9. 자극적 RP(베드씬/범죄) 1차 거부 시 비검열 폴백 요약 + resolved_emotion_ids 자동 감정 해소 + 삭제 구간 자동 재요약 금지 검증
+// 9. 자극적 RP(베드씬/범죄) 1차 거부 시 비검열 폴백 요약 + resolved_emotion_ids & resolved_plot_ids 자동 회수 + 삭제 구간 자동 재요약 금지 검증
 const targetResolveEmoId = store.ducky[0].id;
+const targetResolvePlotId = store.duckLore.plots[0].id;
 globalThis.__simulateSummaryRefusal = true;
 globalThis.__resolveExistingEmotion = true;
+globalThis.__resolveExistingPlot = true;
 await summarizeRangeNow(10, 19, { silent: true });
 globalThis.__simulateSummaryRefusal = false;
 globalThis.__resolveExistingEmotion = false;
+globalThis.__resolveExistingPlot = false;
 
 const resolvedEmo = store.ducky.find((e) => e.id === targetResolveEmoId);
 assert.equal(resolvedEmo.is_resolved, true, 'resolved_emotion_ids로 반환된 기존 감정은 is_resolved: true로 자동 해소되어야 함');
 assert.equal(resolvedEmo.is_active, false, '해소된 감정은 자동으로 비활성화(is_active: false)되어야 함');
+const resolvedPlot = store.duckLore.plots.find((p) => p.id === targetResolvePlotId);
+assert.equal(resolvedPlot.is_resolved, true, 'resolved_plot_ids로 반환된 기존 복선은 자동으로 is_resolved: true 회수 처리되어야 함');
 assert.equal(store.lastSummarizedIndex, 19);
-assert.ok(
-    !store.stateSheet.userInventory.includes('Smartphone'),
-    '다음 구간(#11~#20)이 자동 요약되어도 사용자가 수동 삭제했던 소지품(Smartphone)은 절대 다시 부활하면 안 됨',
-);
 const secondMemId = store.memories.find((m) => m.msgRange[0] === 10 && m.msgRange[1] === 19)?.id;
 assert.ok(secondMemId, '#11~#20 기억이 존재해야 함');
 await deleteMemory(secondMemId, 'episodic');
@@ -686,7 +801,9 @@ assert.equal(store.memories.length, 0);
 assert.equal(store.ducky.length, 0, '일괄 삭제 시 감정기억(ducky)도 함께 초기화');
 assert.ok(store.lastSummarizedIndex >= 19, '일괄 삭제 후에도 과거 대화가 멋대로 자동 재요약되지 않도록 lastSummarizedIndex 유지');
 
-// UI 모듈(duckyManager.js, duckyUI.js, ui.js, duckBoardUI.js, index.js) 정적/동적 import 무결성 검증
+// UI 모듈(duckLoreManager.js, duckLoreUI.js, duckyManager.js, duckyUI.js, ui.js, duckBoardUI.js, index.js) 정적/동적 import 무결성 검증
+await import('../src/duckLoreManager.js');
+await import('../src/duckLoreUI.js');
 await import('../src/duckyManager.js');
 await import('../src/duckyUI.js');
 await import('../src/duckBoardUI.js');
@@ -730,6 +847,8 @@ const compatStore = getChatStore();
 assert.equal(compatStore.ducky[0].summary_ko, '', '구버전 감정 항목의 누락된 summary_ko가 빈 문자열로 안전 초기화되어야 함');
 assert.deepEqual(compatStore.personaAnchors, {}, '구버전 채팅의 누락된 personaAnchors가 빈 객체로 안전 초기화되어야 함');
 assert.equal(compatStore.personaAnchorsInitialized, false);
+assert.ok(compatStore.duckLore && Array.isArray(compatStore.duckLore.npcs), '구버전 채팅에 duckLore가 없어도 빈 구조로 안전 초기화되어야 함');
+assert.deepEqual(compatStore.stateSheet, { location: 'Harbor Cafe', time: 'Evening' }, '구버전 state 데이터는 삭제하지 않고 무시하여 기존 백업 호환성 유지');
 
 // 10-2. 고착화 방지 ④: personaAnchor 1회 추출, 15단어 이하 제한, 캐싱(재호출 시 API 0회), <core_emotional_imprints> 바로 위 배치 검증
 const callsBeforeAnchor = mockSendRequestCalls.length;
@@ -940,11 +1059,16 @@ assert.equal(privCtx.sceneVisibility, 'PRIVATE');
 assert.equal(privCtx.recentMessages.length, 0, 'PRIVATE 장면에서는 사생활 유출 방지를 위해 최근 원문 대화 턴이 완전히 배제(0개)되어야 함');
 assert.ok(privCtx.recentSummaryText.includes('[PRIVATE_SCENE_DO_NOT_LEAK]'), 'PRIVATE 장면에서는 요약이 [PRIVATE_SCENE_DO_NOT_LEAK] 태그로 감싸져야 함');
 
-// 11-4. 비동기 2단계 체이닝 (Temp 0.8 + maxTokens >= 3500 + 장애 격리) 검증
+// 11-4. 비동기 2단계 체이닝 (Temp 0.95 강제 기본 ON + maxTokens >= 3500 + 장애 격리) 검증
 const boardCountBeforeChain = getDuckBoardStore().posts.length;
 await triggerAutoDuckBoardAfterSummary({ sceneVisibility: 'PRIVATE' });
 const lastBoardCall = mockSendRequestCalls.at(-1);
-assert.deepEqual(lastBoardCall.overridePayload, { temperature: 0.8 }, '2단계 DuckBoard 배치 생성은 창의적인 커뮤니티 드립을 위해 Temp 0.8로 호출되어야 함');
+assert.deepEqual(
+    lastBoardCall.overridePayload,
+    { temperature: 0.95 },
+    '2단계 DuckBoard 배치 생성은 기본 체크 ON 상태에서 temperature: 0.95로 강제 덮어쓰기 호출되어야 함',
+);
+assert.equal(lastBoardCall.custom.includePreset, false, 'Temp 0.95 강제 ON 시 프리셋 간섭 차단을 위해 includePreset: false여야 함');
 assert.ok(lastBoardCall.maxTokens >= 3500, '2단계 DuckBoard 배치 생성은 JSON 절단 방지를 위해 maxTokens >= 3500이어야 함');
 assert.equal(getDuckBoardStore().posts.length, boardCountBeforeChain + 10, '1단계 자동 요약 직후 백그라운드 2단계 체이닝으로 새 글 10개가 자동 생성되어야 함');
 
@@ -1057,7 +1181,7 @@ assert.equal(
 );
 const modeAPrompt = mockSendRequestCalls.at(-1).messages[1].content;
 assert.ok(
-    modeAPrompt.startsWith('[MANUAL REFRESH MODE A — TOP-PRIORITY LOCATION TRANSITION & PRIVACY SELF-CHECK]'),
+    modeAPrompt.startsWith('[MANUAL REFRESH MODE A — TOP-PRIORITY LOCATION TRANSITION'),
     '모드 A 프롬프트 최상단에 중간 장소 이동(PUBLIC ↔ PRIVATE 전환) 사생활 보호 자체 판별 가드가 명시되어야 함',
 );
 assert.ok(modeAPrompt.includes('[latest_unsummarized_turns'), '모드 A 프롬프트에 latest_unsummarized_turns 섹션이 포함되어야 함');
@@ -1103,5 +1227,457 @@ mockContext.chatId = 'aria_chat_01';
 mockContext.chatMetadata = prevChatMeta;
 handleDuckBoardChatChanged();
 console.log('PASS: 수동 [새로고침] 모드 A/B 분기 및 lastGeneratedMsgId 라이프사이클 동기화 완벽 검증');
+
+console.log('--- 13. 요약 완료 후 최근 대화 10개 삭제 시 잔존 데이터(DuckLore·Ducky·DuckBoard·인플라이트 큐·stale) 완전 배제 검증 ---');
+mockContext.chatId = 'aria_delete_rollback_test';
+mockContext.chatMetadata = {};
+mockContext.chat = [];
+for (let i = 0; i < 10; i++) {
+    mockContext.chat.push({
+        is_user: i % 2 === 0,
+        mes: `1구간 정상 대화입니다 (#${i + 1}): 항구 카페에서 황동 열쇠를 확인했다.`,
+    });
+}
+
+// 13-1. #1~#10 (0..9) 요약 완료 -> 초기 DuckLore(김태호 NPC, 옛 등대 약속 복선, 황동 열쇠 영구변화) 및 Ducky 감정 생성
+await summarizeRangeNow(0, 9, { silent: true });
+const rbStore = getChatStore();
+assert.equal(rbStore.duckLore.npcs.length, 1);
+assert.equal(rbStore.duckLore.npcs[0].name_ko, '김태호');
+assert.equal(rbStore.duckLore.plots.length, 2);
+assert.equal(rbStore.duckLore.permanentChanges.length, 1);
+const firstPhaseEmoId = rbStore.ducky[0].id;
+const firstPhasePlotId = rbStore.duckLore.plots[0].id;
+
+// 13-2. 마음에 안 드는 #11~#20 (10..19) 대화 10개 진행 및 요약 완료 (지하실 납치 전개 + 신규 NPC/복선/영구 격변 + 기존 복선/감정 해소 + DuckBoard 소문 생성)
+for (let i = 10; i < 20; i++) {
+    mockContext.chat.push({
+        is_user: i % 2 === 0,
+        mes: `2구간 마음에 안 드는 전개 (#${i + 1}): 폐쇄된 지하실에 갇혀 심하게 다투었다.`,
+    });
+}
+
+globalThis.__customSummaryHook = async () =>
+    JSON.stringify({
+        summary: 'Minsu and Aria were locked inside Abandoned Basement and had a bitter fallout over the broken compass.',
+        scene_visibility: 'PRIVATE',
+        time_location: 'Midnight, Abandoned Basement',
+        keywords_en: ['Abandoned Basement', 'broken compass', 'fallout'],
+        keywords_ko: ['폐쇄된 지하실', '부서진 나침반', '결별'],
+        lore_updates: {
+            npcs_upsert: [
+                {
+                    name_en: 'Park Jin-woo (박진우)',
+                    name_ko: '박진우',
+                    role: 'Basement Captor',
+                    traits: 'Cruel warden holding the padlock key',
+                    relationship: 'Hostile captor',
+                },
+            ],
+            new_plots: [
+                {
+                    category: 'crisis',
+                    summary: 'Break the Abandoned Basement padlock before dawn',
+                    is_private: true,
+                },
+            ],
+            new_permanent_changes: [
+                {
+                    fact: 'Became hostile captives after bitter betrayal in Abandoned Basement',
+                    is_major_relationship_shift: true,
+                },
+            ],
+        },
+        resolved_plot_ids: [firstPhasePlotId],
+        emotional_memories: [
+            {
+                character: 'Aria',
+                category: 'anger',
+                importance: 9,
+                summary: 'Aria felt intense betrayal toward Minsu inside the Abandoned Basement.',
+                quote: '"폐쇄된 지하실에서 널 믿은 내가 바보였어!"',
+                keywords: ['지하실', '배신', 'Abandoned Basement'],
+            },
+        ],
+        resolved_emotion_ids: [firstPhaseEmoId],
+    });
+
+await summarizeRangeNow(10, 19, { silent: true, triggerDuckBoard: true });
+await triggerAutoDuckBoardAfterSummary({ sceneVisibility: 'PRIVATE' });
+await queuePostRumorForChat(getDuckBoardStore().posts[0].id);
+globalThis.__customSummaryHook = null;
+
+// 삭제 전에는 #11~#20 데이터가 DuckLore·Ducky·DuckBoard에 반영되어 있음
+assert.ok(rbStore.duckLore.npcs.some((n) => n.name_ko === '박진우'));
+assert.ok(rbStore.duckLore.plots.some((p) => p.summary.includes('Abandoned Basement padlock')));
+assert.ok(rbStore.duckLore.permanentChanges.some((c) => c.fact.includes('hostile captives')));
+assert.equal(rbStore.duckLore.anchorUpdateSuggested, true);
+assert.equal(rbStore.duckLore.plots.find((p) => p.id === firstPhasePlotId).is_resolved, true);
+assert.equal(rbStore.ducky.find((e) => e.id === firstPhaseEmoId).is_resolved, true);
+assert.ok(rbStore.ducky.some((e) => e.summary.includes('Abandoned Basement')));
+assert.equal(getDuckBoardStore().pendingRumors.length, 1);
+
+// 13-3. 사용자가 마음에 안 드는 최근 대화 10개(#11~#20)를 싹 삭제!
+mockContext.chat.splice(10, 10);
+assert.equal(mockContext.chat.length, 10);
+await syncOnMessageDeleted(mockContext.chat.length);
+
+// 검증 A: 요약 기억·DuckLore(NPC/복선/영구변화/회수됐던 이전 복선)·Ducky·DuckBoard 소문/자동게시글 모두 #1~#10 시점으로 완벽히 롤백되었는가?
+assert.equal(rbStore.memories.length, 1, '삭제된 #11~#20 요약 기억은 제거되고 #1~#10만 남아야 함');
+assert.ok(!rbStore.duckLore.npcs.some((n) => n.name_ko === '박진우'), '삭제된 #11~#20에서 추가된 NPC는 제거되어야 함');
+assert.equal(rbStore.duckLore.npcs[0].name_ko, '김태호', '#1~#10 NPC는 보존되어야 함');
+assert.ok(!rbStore.duckLore.plots.some((p) => p.summary.includes('Abandoned Basement')), '삭제된 #11~#20 복선은 제거되어야 함');
+assert.equal(rbStore.duckLore.plots.find((p) => p.id === firstPhasePlotId).is_resolved, false, '삭제된 #11~#20에서 회수됐던 #1~#10 복선은 다시 미해결 상태로 복원되어야 함');
+assert.ok(!rbStore.duckLore.permanentChanges.some((c) => c.fact.includes('hostile captives')), '삭제된 #11~#20 영구 설정 변화는 제거되어야 함');
+assert.equal(rbStore.duckLore.anchorUpdateSuggested, false, '삭제 구간에 의한 anchorUpdateSuggested 배너도 해제되어야 함');
+assert.ok(!rbStore.ducky.some((e) => e.summary.includes('Abandoned Basement')), '삭제된 #11~#20에서 생성된 Ducky 감정은 완전 제거되어야 함');
+assert.equal(rbStore.ducky.find((e) => e.id === firstPhaseEmoId).is_resolved, false, '삭제된 #11~#20에 의해 해소됐던 #1~#10 감정은 다시 미해소 활성 상태로 복원되어야 함');
+assert.equal(rbStore.ducky.find((e) => e.id === firstPhaseEmoId).is_active, true);
+assert.equal(getDuckBoardStore().pendingRumors.length, 0, '삭제된 대화 시점에 예약된 DuckBoard 소문도 제거되어야 함');
+assert.equal(getDuckBoardStore().posts.length, 0, '삭제된 대화 시점에 자동 생성된 DuckBoard 게시글도 제거되어야 함');
+
+// 검증 B: 다음 새 대화(#11, 박진우 이름까지 언급 시도!) 생성 시에도 삭제된 #11~#20 내용이 단 1글자도 주입되지 않는가?
+mockContext.chat.push({
+    is_user: true,
+    mes: '비가 좀 그치면 이제 슬슬 옛 등대 쪽으로 출발해 볼까?',
+});
+await injectMemoriesBeforeGeneration(mockContext.chat, 64000, 'chat');
+const allInjectedCombined = [
+    mockPrompts[PROMPT_KEY_STATIC]?.value || '',
+    mockPrompts[PROMPT_KEY_DYNAMIC]?.value || '',
+    mockPrompts[PROMPT_KEY_RUMOR]?.value || '',
+].join('\n');
+for (const forbiddenLeak of [
+    'Abandoned Basement',
+    'Park Jin-woo',
+    '박진우',
+    'Broken compass',
+    'hostile captives',
+    'padlock',
+    '폐쇄된 지하실',
+]) {
+    assert.ok(
+        !allInjectedCombined.includes(forbiddenLeak),
+        `삭제된 #11~#20의 잔존 키워드("${forbiddenLeak}")가 프롬프트 어디에도 주입되면 안 됨`,
+    );
+}
+assert.ok(mockPrompts[PROMPT_KEY_STATIC].value.includes('<world_lore_and_plots>'), '#1~#10 세계관 수첩은 정상 주입되어야 함');
+
+// 13-4. 자가 치유(Self-Healing) 검증: MESSAGE_DELETED 이벤트 누락 시에도 생성 직전 DuckLore가 자동 롤백되는가?
+for (let i = mockContext.chat.length; i < 20; i++) {
+    mockContext.chat.push({ is_user: i % 2 === 0, mes: `임시 대화 #${i + 1}` });
+}
+globalThis.__customSummaryHook = async () =>
+    JSON.stringify({
+        summary: 'Temporary secret bunker plot that will be deleted without event.',
+        scene_visibility: 'PRIVATE',
+        time_location: 'Secret Bunker',
+        keywords_en: ['Secret Bunker'],
+        keywords_ko: ['비밀 벙커'],
+        lore_updates: {
+            npcs_upsert: [],
+            new_plots: [{ category: 'foreshadow', summary: 'Secret Bunker self-destruct timer', is_private: true }],
+            new_permanent_changes: [{ fact: 'Trapped inside Secret Bunker permanently', is_major_relationship_shift: false }],
+        },
+        resolved_plot_ids: [],
+        emotional_memories: [],
+        resolved_emotion_ids: [],
+    });
+await summarizeRangeNow(10, 19, { silent: true });
+globalThis.__customSummaryHook = null;
+assert.ok(rbStore.duckLore.permanentChanges.some((c) => c.fact.includes('Secret Bunker')));
+
+// 이벤트 호출 없이(syncOnMessageDeleted 생략!) chat 배열만 10개로 절단 후 곧바로 프롬프트 주입 호출
+mockContext.chat.splice(10);
+await injectMemoriesBeforeGeneration(mockContext.chat, 64000, 'chat');
+assert.ok(!rbStore.duckLore.permanentChanges.some((c) => c.fact.includes('Secret Bunker')), 'MESSAGE_DELETED 이벤트 누락 시에도 프롬프트 조립 직전에 DuckLore 자가 치유 롤백이 작동해야 함');
+assert.ok(!mockPrompts[PROMPT_KEY_STATIC].value.includes('Secret Bunker'));
+assert.ok(!mockPrompts[PROMPT_KEY_DYNAMIC].value.includes('Secret Bunker'));
+
+// 13-5. 비동기 요약 진행 중(In-Flight) 사용자가 메시지를 삭제했을 때 뒤늦게 완료된 요약이 저장되지 않고 취소되는지 검증
+for (let i = 10; i < 20; i++) {
+    mockContext.chat.push({ is_user: i % 2 === 0, mes: `인플라이트 삭제 테스트 메시지 #${i + 1}` });
+}
+globalThis.__customSummaryHook = async () => {
+    mockContext.chat.splice(10, 10);
+    await syncOnMessageDeleted(mockContext.chat.length);
+    return JSON.stringify({
+        summary: 'In-flight ghost summary that must never be saved after deletion.',
+        scene_visibility: 'PUBLIC',
+        time_location: 'Ghost Tower',
+        keywords_en: ['Ghost Tower'],
+        keywords_ko: ['유령의 탑'],
+        lore_updates: {
+            npcs_upsert: [],
+            new_plots: [],
+            new_permanent_changes: [{ fact: 'Moved into Ghost Tower forever', is_major_relationship_shift: false }],
+        },
+        resolved_plot_ids: [],
+        emotional_memories: [],
+        resolved_emotion_ids: [],
+    });
+};
+const ghostSaved = await summarizeRangeNow(10, 19, { silent: true });
+globalThis.__customSummaryHook = null;
+assert.equal(ghostSaved, null, '요약 API 호출 도중 메시지가 삭제되면 뒤늦게 도착한 요약 결과는 저장 취소(null)되어야 함');
+assert.ok(!rbStore.duckLore.permanentChanges.some((c) => c.fact.includes('Ghost Tower')), '취소된 인플라이트 요약이 DuckLore를 오염시키면 안 됨');
+assert.equal(rbStore.memories.length, 1, '취소된 인플라이트 요약이 memories에 추가되면 안 됨');
+
+// 13-6. stale 표시된 기억 및 감정이 프롬프트 주입에서 완전히 배제되는지 검증
+rbStore.memories[0].stale = true;
+rbStore.ducky.forEach((e) => {
+    e.stale = true;
+});
+await injectMemoriesBeforeGeneration(mockContext.chat, 64000, 'chat');
+assert.equal(mockPrompts[PROMPT_KEY_DYNAMIC].value, '', 'stale 상태인 요약 기억은 동적 프롬프트에 주입되면 안 됨');
+assert.ok(!mockPrompts[PROMPT_KEY_STATIC].value.includes('<core_emotional_imprints>'), 'stale 상태인 Ducky 감정은 정적 프롬프트에 주입되면 안 됨');
+console.log('PASS: 최근 대화 삭제 시 잔존 데이터(DuckLore·Ducky·DuckBoard·인플라이트·stale) 완전 배제 검증 완료');
+
+console.log('--- 14. DuckLore 핵심 시너지 (비공개 복선 DuckBoard 100% 차단, NPC 카메오 고정닉 캐싱, [🐤 감정 추적] 승격, 관계 격변 앵커 배너, 배치 번역) 검증 ---');
+// 14-1. 사생활 보호(Fog of War): is_private=true 복선은 DuckBoard 컨텍스트 및 프롬프트에서 100% 차단되고, 공개 복선(is_private=false)만 사전 빌드업용으로 전달되는지 검증
+const boardLoreCtx = buildDuckLoreContextForBoard();
+assert.equal(boardLoreCtx.publicPlotLines.length, 1, '공개 복선(is_private: false) 1건만 DuckBoard에 전달되어야 함');
+assert.ok(boardLoreCtx.publicPlotLines[0].includes('smuggling crackdown rumor'), '공개 위기 소문은 사전 빌드업용으로 포함되어야 함');
+assert.ok(
+    !boardLoreCtx.publicPlotLines.some((l) => l.includes('Old Lighthouse') || l.includes('midnight')),
+    'is_private: true인 비밀 약속 복선은 DuckBoard 컨텍스트에서 100% 제외되어야 함',
+);
+
+// 14-2. NPC 카메오 등판 및 boardNick 영구 캐싱 검증
+const targetNpc = rbStore.duckLore.npcs[0];
+assert.equal(targetNpc.boardNick, '', '카메오 등판 전 초기 boardNick은 비어 있어야 함');
+
+await refreshDuckBoardPosts({ triggerSource: 'manual', forceNpcCameo: true, cameoNpcId: targetNpc.id });
+const cameoBoardPrompt1 = mockSendRequestCalls.at(-1).messages[1].content;
+assert.ok(
+    !cameoBoardPrompt1.includes('Secretly meet alone at Old Lighthouse'),
+    'DuckBoard 실제 LLM 프롬프트 어디에도 비공개(is_private: true) 복선이 절대 노출되면 안 됨',
+);
+assert.ok(
+    cameoBoardPrompt1.includes('smuggling crackdown rumor'),
+    '공개 복선은 DuckBoard 사전 루머 빌드업 섹션에 전달되어야 함',
+);
+assert.equal(
+    targetNpc.boardNick,
+    '항구호랑이대장',
+    '최초 NPC 카메오 등판 시 부여된 고정닉이 chat_metadata.duckMemory.duckLore.npcs[0].boardNick에 영구 캐싱되어야 함',
+);
+assert.notEqual(targetNpc.boardNick, getDuckBoardStore().charFixedNick, 'NPC 고정닉은 주인공 charFixedNick과 겹치지 않아야 함');
+const cameoPost1 = getDuckBoardStore().posts.find((p) => p.isNpcCameo && p.npcId === targetNpc.id);
+assert.ok(cameoPost1, '카메오 게시글에 isNpcCameo: true 및 npcId 메타데이터가 기록되어야 함');
+assert.equal(cameoPost1.author, '항구호랑이대장');
+
+// 2차 카메오 등판 시에도 캐싱된 동일한 boardNick이 프롬프트로 전달되고 그대로 유지되는지 검증
+await refreshDuckBoardPosts({ triggerSource: 'manual', forceNpcCameo: true, cameoNpcId: targetNpc.id });
+const cameoBoardPrompt2 = mockSendRequestCalls.at(-1).messages[1].content;
+assert.ok(
+    cameoBoardPrompt2.includes('boardNick: "항구호랑이대장" (MUST reuse'),
+    '이후 카메오 등판 시 영구 캐싱된 boardNick 재사용 지시가 프롬프트에 포함되어야 함',
+);
+assert.equal(targetNpc.boardNick, '항구호랑이대장', '2차 등판 후에도 동일한 boardNick이 불변 유지되어야 함');
+
+// 14-3. [🐤 감정 추적] 원클릭 승격 토글 -> trackedChars 즉시 반영 + 초경량 personaAnchor 자동 세팅 검증
+const promoteRes = await toggleNpcDuckyTracking(targetNpc.id);
+assert.equal(promoteRes.tracked, true);
+assert.ok(rbStore.trackedChars.includes('김태호'), '[🐤 감정 추적] 클릭 시 해당 NPC가 trackedChars에 즉시 추가되어야 함');
+assert.ok(rbStore.trackedChars.length >= 2, 'trackedChars가 2명 이상이 되어 Ducky 다중 캐릭터 필터 탭 노출 조건 충족');
+assert.ok(rbStore.personaAnchors['김태호'], 'NPC의 role+traits를 바탕으로 초기 personaAnchor가 자동 세팅되어야 함');
+assert.ok(rbStore.personaAnchors['김태호'].split(' ').length <= 15, '자동 세팅된 NPC personaAnchor도 15단어 이내여야 함');
+
+const demoteRes = await toggleNpcDuckyTracking(targetNpc.id);
+assert.equal(demoteRes.tracked, false);
+assert.ok(!rbStore.trackedChars.includes('김태호'), '토글 재클릭 시 trackedChars에서 즉시 해제되어야 함');
+
+// 14-4. 중대한 관계 변화(is_major_relationship_shift: true) 시 personaAnchor 갱신 추천 배너 노출 및 원클릭 갱신 검증
+await addDuckLoreItemManual('perm', {
+    fact: 'Aria and Minsu confessed their feelings and started living together',
+    is_major_relationship_shift: true,
+});
+rbStore.duckLore.anchorUpdateSuggested = true;
+rbStore.duckLore.anchorUpdateReason = 'Aria and Minsu confessed their feelings and started living together';
+const bannerHtml = buildAnchorSuggestionBannerHtml(rbStore.duckLore);
+assert.ok(
+    bannerHtml.includes('💡 큰 관계 변화가 감지되었습니다. 캐릭터 말투 앵커'),
+    'DuckLore/Ducky 공용 말투 앵커 업데이트 추천 배너 문구가 정확히 생성되어야 함',
+);
+const updatedAnchors = await extractPersonaAnchorsOnce({ force: true });
+assert.ok(updatedAnchors.Aria.includes('devoted partner'), '원클릭 업데이트 시 영구 설정 변화를 반영한 최신 말투 앵커로 갱신되어야 함');
+assert.equal(rbStore.duckLore.anchorUpdateSuggested, false, '앵커 업데이트 완료 즉시 추천 배너 플래그가 false로 닫혀야 함');
+
+// 14-5. DuckLore 배치 1-Call 한글 번역 및 프롬프트 영문 보호 검증
+const loreTransRes = await translateDuckLoreBatch();
+assert.ok(loreTransRes.succeeded >= 4, '미번역 DuckLore 필드들이 배치 1-Call로 일괄 한글 번역되어야 함');
+assert.equal(loreTransRes.apiCalls, 1, '10개 이하의 미번역 DuckLore 필드는 단 1회 API 호출로 처리되어야 함');
+assert.ok(targetNpc.role_ko.startsWith('[번역됨]'), 'NPC 역할 한글 번역(_ko)이 저장되어야 함');
+assert.ok(rbStore.duckLore.plots[0].summary_ko.startsWith('[번역됨]'), '복선 한글 번역(summary_ko)이 저장되어야 함');
+assert.ok(rbStore.duckLore.permanentChanges[0].fact_ko.startsWith('[번역됨]'), '영구 설정 변화 한글 번역(fact_ko)이 저장되어야 함');
+
+const lorePromptCheck = buildWorldLoreAndPlotsBlock();
+const npcPromptCheck = buildMentionedNpcsBlock({
+    recentChatMessages: [{ is_user: true, mes: '김태호 대장님한테 연락 왔어.' }],
+});
+assert.ok(!lorePromptCheck.blockText.includes('[번역됨]'), 'UI 전용 _ko 번역문은 <world_lore_and_plots> 프롬프트에 절대 포함되면 안 됨');
+assert.ok(!npcPromptCheck.blockText.includes('[번역됨]'), 'UI 전용 _ko 번역문은 <mentioned_npcs> 프롬프트에 절대 포함되면 안 됨');
+console.log('PASS: DuckLore 핵심 시너지 전 항목 검증 완료');
+
+console.log('--- 15. DuckMemory/DuckBoard 연결 프로필 완전 분리, Temp 0.95 강제 ON/OFF, 삭제 프로필 폴백, 무필터 고자극 프롬프트 및 미이스케이프 따옴표 JSON 복구 검증 ---');
+assert.equal(DUCKBOARD_FORCED_TEMPERATURE, 0.95);
+
+// 15-1. 기본값('')일 때는 DuckMemory 프로필('prof_gemini_flash')로 안전 라우팅됨을 확인
+updateSettings({
+    summaryProfileId: 'prof_gemini_flash',
+    forceTemperature: true,
+    duckBoardProfileId: '',
+    duckBoardForceTemperature: true,
+});
+assert.deepEqual(
+    resolveDuckBoardProfileId(),
+    { profileId: 'prof_gemini_flash', usedFallback: false, profileName: 'Gemini Flash Summary' },
+    'duckBoardProfileId가 비어 있을 때는 DuckMemory 프로필을 기본값으로 사용해야 함',
+);
+
+// 15-2. 삭제되었거나 존재하지 않는 프로필 ID 설정 시 오류 없이 DuckMemory 프로필로 자동 안전 폴백 검증
+updateSettings({ duckBoardProfileId: 'deleted_missing_profile_999' });
+const fallbackResolved = resolveDuckBoardProfileId();
+assert.equal(fallbackResolved.profileId, 'prof_gemini_flash', '삭제된 프로필 ID를 가리킬 때 오류 없이 DuckMemory 프로필로 폴백해야 함');
+assert.equal(fallbackResolved.usedFallback, true, '삭제된 프로필 폴백 여부가 true로 표시되어야 함');
+const fallbackPing = await testDuckBoardProfileConnection();
+assert.equal(fallbackPing.ok, true);
+assert.equal(fallbackPing.profileId, 'prof_gemini_flash');
+assert.equal(fallbackPing.forcedTemp, 0.95);
+
+// 15-3. DuckBoard 전용 프로필('prof_board_grok') 선택 시 모든 DuckBoard API 경로가 전용 프로필 + Temp 0.95로 호출되고,
+//       DuckMemory 요약기(summarizer.js)는 여전히 'prof_gemini_flash' + Temp 0.1로 100% 격리되는지 검증!
+updateSettings({
+    summaryProfileId: 'prof_gemini_flash',
+    forceTemperature: true,
+    duckBoardProfileId: 'prof_board_grok',
+    duckBoardForceTemperature: true,
+});
+
+// (a) DuckBoard 연결 테스트
+const boardPing = await testDuckBoardProfileConnection();
+assert.equal(boardPing.profileId, 'prof_board_grok');
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok');
+assert.deepEqual(mockSendRequestCalls.at(-1).overridePayload, { temperature: 0.95 });
+
+// (b) 자동 체이닝 10개 배치 생성
+await triggerAutoDuckBoardAfterSummary({ sceneVisibility: 'PUBLIC' });
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok', '자동 체이닝 배치 생성이 DuckBoard 전용 프로필을 타야 함');
+assert.deepEqual(mockSendRequestCalls.at(-1).overridePayload, { temperature: 0.95 }, '자동 체이닝에 Temp 0.95 강제 적용');
+
+// (c) 수동 새로고침 (모드 B & 모드 A)
+await refreshDuckBoardPosts({ triggerSource: 'manual', manualModeOverride: 'mode_b' });
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok', '수동 새로고침 모드 B가 DuckBoard 전용 프로필을 타야 함');
+assert.deepEqual(mockSendRequestCalls.at(-1).overridePayload, { temperature: 0.95 });
+
+await refreshDuckBoardPosts({ triggerSource: 'manual', manualModeOverride: 'mode_a' });
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok', '수동 새로고침 모드 A가 DuckBoard 전용 프로필을 타야 함');
+assert.deepEqual(mockSendRequestCalls.at(-1).overridePayload, { temperature: 0.95 });
+
+// (d) [댓글 더보기]
+const targetBoardPostId = getDuckBoardStore().posts[0].id;
+await generateMoreCommentsForPost(targetBoardPostId);
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok', '[댓글 더보기]가 DuckBoard 전용 프로필을 타야 함');
+assert.deepEqual(mockSendRequestCalls.at(-1).overridePayload, { temperature: 0.95 }, '[댓글 더보기]에 Temp 0.95 강제 적용');
+
+// (e) 사용자 직접 글쓰기 및 댓글 작성 시 NPC 반응 댓글
+const userCreatedPost = await createUserPost({
+    category: '저격/이슈',
+    title: '야 솔직히 오늘 등대 경비대 일처리 레전드 아니냐ㅋㅋ',
+    content: '순찰 돈다면서 커피만 마시던데 실화임?',
+    author: 'ㅇㅇ(118.235)',
+});
+const reactionToPost = await generateCommunityReactionToUser(userCreatedPost.id, userCreatedPost.content, true);
+assert.ok(reactionToPost.length >= 1, '사용자 새 글에 무필터 NPC 반응 댓글이 생성되어야 함');
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok', '사용자 글 반응 댓글도 DuckBoard 전용 프로필을 타야 함');
+assert.deepEqual(mockSendRequestCalls.at(-1).overridePayload, { temperature: 0.95 }, '사용자 반응 댓글에도 Temp 0.95 강제 적용');
+
+const userCmt = await addUserComment(userCreatedPost.id, '반박 시 니 말이 다 틀림ㅋㅋ', 'ㅇㅇ(118.235)');
+const reactionToCmt = await generateCommunityReactionToUser(userCreatedPost.id, userCmt.text, false, { forceRun: true });
+assert.ok(reactionToCmt.length >= 1);
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok', '사용자 댓글 반응도 DuckBoard 전용 프로필을 타야 함');
+assert.deepEqual(mockSendRequestCalls.at(-1).overridePayload, { temperature: 0.95 });
+
+// (f) DuckMemory 요약기는 DuckBoard 설정(prof_board_grok, 0.95)에 전혀 오염되지 않고 prof_gemini_flash + Temp 0.1을 유지하는지 검증!
+rbStore.memories[0].stale = false;
+await summarizeRangeNow(0, 5, { silent: true });
+const lastSummaryCall = mockSendRequestCalls.findLast((c) =>
+    c.messages?.[0]?.content?.includes('DuckMemory, DuckLore & Ducky Engine'),
+);
+assert.equal(lastSummaryCall.profileId, 'prof_gemini_flash', 'DuckMemory 요약은 반드시 DuckMemory 전용 프로필만 사용해야 함');
+assert.deepEqual(lastSummaryCall.overridePayload, { temperature: 0.1 }, 'DuckMemory 요약은 반드시 Temp 0.1 격리를 유지해야 함');
+
+// 15-4. DuckBoard Temperature 강제 덮어쓰기 체크 해제(OFF) 시 오버라이드 제거 및 프로필 프리셋 유지 검증
+updateSettings({ duckBoardForceTemperature: false });
+await refreshDuckBoardPosts({ triggerSource: 'manual', manualModeOverride: 'mode_b' });
+assert.equal(mockSendRequestCalls.at(-1).profileId, 'prof_board_grok');
+assert.deepEqual(
+    mockSendRequestCalls.at(-1).overridePayload,
+    {},
+    'DuckBoard Temp 강제 덮어쓰기 OFF 시 temperature 오버라이드가 비워져야 함',
+);
+assert.equal(
+    mockSendRequestCalls.at(-1).custom.includePreset,
+    true,
+    'DuckBoard Temp 강제 덮어쓰기 OFF 시 선택한 프로필 프리셋의 Temperature를 따르도록 includePreset: true여야 함',
+);
+updateSettings({ duckBoardForceTemperature: true });
+
+// 15-5. 무필터·고자극 커뮤니티 프롬프트 핵심 지시문 포함 검증
+assert.ok(
+    DUCKBOARD_BATCH_SYSTEM_PROMPT.includes('UNFILTERED FICTIONAL NETIZEN MODE') &&
+        DUCKBOARD_BATCH_SYSTEM_PROMPT.includes('ㅅㅂ') &&
+        DUCKBOARD_BATCH_SYSTEM_PROMPT.includes('존나') &&
+        DUCKBOARD_BATCH_SYSTEM_PROMPT.includes('병신') &&
+        DUCKBOARD_BATCH_SYSTEM_PROMPT.includes('광기 주접'),
+    '배치 시스템 프롬프트에 무필터 비속어·억까·광기 주접·모범생 말투 금지 지시가 명시되어야 함',
+);
+assert.ok(
+    DUCKBOARD_MORE_COMMENTS_SYSTEM_PROMPT.includes('급발진') && DUCKBOARD_REPLY_SYSTEM_PROMPT.includes('주작'),
+    '댓글 더보기 및 사용자 반응 시스템 프롬프트에도 동일한 무필터 키배 톤이 적용되어야 함',
+);
+
+// 15-6. 고온(Temp 0.95) 거친 대사·욕설·미이스케이프 큰따옴표("...") 및 생 줄바꿈이 섞인 깨진 JSON 복구 내구성 검증
+const rawUnescapedSlangBatchJson = `{
+  "galleryName": "항구 뒷담 마이너 갤러리",
+  "charFixedNick": "새벽의등대지기",
+  "categories": ["저격/이슈", "사건/사고", "찌라시"],
+  "posts": [
+    {
+      "category": "저격/이슈",
+      "title": "[저격] 야 솔직히 "새벽의등대지기" 이 새끼 본인 맞지? ㅅㅂ",
+      "author": "ㅇㅇ(223.38)",
+      "isChar": false,
+      "isNpcCameo": false,
+      "npcId": "",
+      "content": "아까 댓글에 "주작 작작해라 병신아", 이지랄 싸지르던데 능지 처참하네ㅋㅋ
+진짜 열등감 폭발해서 긁힌 티 존나 남 ㅅㅂ",
+      "views": 890,
+      "likes": 44,
+      "comments": [
+        { "author": "ㄱㅁㅊ(110.70)", "isChar": false, "isOp": false, "text": "개소리 작작해라 "알바" 새끼야 PDF 땄다 수고" },
+        { "author": "ㅇㅇ(223.38)", "isChar": false, "isOp": true, "text": "응 고소해봐 "쫄?" ㅋㅋㅋㅋ" }
+      ]
+    }
+  ]
+}`;
+const parsedDirtyBatch = parseBoardBatchJsonWithRecovery(rawUnescapedSlangBatchJson);
+assert.equal(parsedDirtyBatch.posts.length, 1, '문자열 내부에 이스케이프 안 된 큰따옴표("...")와 생 줄바꿈이 있어도 완벽히 파싱되어야 함');
+assert.ok(parsedDirtyBatch.posts[0].title.includes('"새벽의등대지기"'));
+assert.ok(parsedDirtyBatch.posts[0].content.includes('"주작 작작해라 병신아"'));
+assert.equal(parsedDirtyBatch.posts[0].comments.length, 2);
+assert.ok(parsedDirtyBatch.posts[0].comments[0].text.includes('"알바"'));
+
+const rawUnescapedCommentsJson = `{
+  "comments": [
+    { "author": "ㅇㅇ(58.12)", "isChar": false, "isOp": false, "text": "또 "그 팬덤" 몰려와서 지랄하네 ㅅㅂ 팝콘 달달하다" },
+    { "author": "ㅇㅇ(223.38)", "isChar": false, "isOp": true, "text": "눈깔 있으면 본문 다시 읽어라 "능지" 처참하네ㅋㅋ" }
+  ]
+}`;
+const parsedDirtyComments = parseBoardCommentsJsonWithRecovery(rawUnescapedCommentsJson);
+assert.equal(parsedDirtyComments.length, 2, '댓글 JSON 내 미이스케이프 따옴표도 손실 없이 복구되어야 함');
+assert.ok(parsedDirtyComments[0].text.includes('"그 팬덤"'));
+console.log('PASS: DuckMemory/DuckBoard 프로필 분리, Temp 0.95 강제, 폴백, 무필터 프롬프트 및 따옴표 복구 전 항목 검증 완료');
 
 console.log('\n✅ ALL DUCKMEMORY PIPELINE TESTS PASSED!');

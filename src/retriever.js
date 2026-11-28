@@ -1,11 +1,14 @@
 /**
- * DuckMemory 한↔영 하이브리드 검색기
- * - `gemini-embedding-001` (`RETRIEVAL_QUERY` + L2 정규화) 코사인 유사도 + 한/영 키워드 매칭 가중 결합
- * - 선택 옵션: 한글 쿼리 경량 영문 재작성
- * - 현재 컨텍스트 창에 이미 노출된 최근 대화 구간(`msgRange`) 중복 요약 자동 제외
- * - 하드 토큰 상한선(Token Budget Cap) 엄격 적용
+ * DuckMemory 한↔영 하이브리드 검색기 & DuckLore 분리 주입 빌더
+ * - 상단 고정 영역(프롬프트 캐시 친화): `<world_lore_and_plots>` (영구 설정 변화 + 진행중 핵심 복선 상위 5개) + `<persona_anchors>` + `<core_emotional_imprints>` + `[Pinned Memories]`
+ * - 하단 동적 영역(IN_CHAT): `<mentioned_npcs>` (최근 2~3개 원문 또는 이번 턴 검색 기억에 이름이 언급된 NPC만 조건부 동적 주입, 미언급 시 0토큰) + `<recalled_memories>`
+ * - 하드 토큰 상한선(Token Budget Cap) 및 삭제 구간 자가 치유(Self-Healing) 엄격 적용
  */
 
+import {
+    buildMentionedNpcsBlock,
+    buildWorldLoreAndPlotsBlock,
+} from './duckLoreManager.js';
 import {
     applyDuckyRecallBoost,
     DUCKY_CATEGORIES,
@@ -16,24 +19,19 @@ import {
     syncDuckyTurnDecay,
 } from './duckyManager.js';
 import { embedQuery } from './embedder.js';
-import { getChatStore } from './memoryManager.js';
+import { getChatStore, syncOnMessageDeleted } from './memoryManager.js';
 import { getSettings } from './settings.js';
-import { countTokens, getParticipantNames } from './stBridge.js';
+import { countTokens } from './stBridge.js';
 import { rewriteQueryToEnglish } from './summarizer.js';
 import {
     cosineSimilarity,
     estimateTokens,
     stripParentheticalKorean,
     tokenizeBilingual,
-    truncateToTokenLimit,
 } from './utils.js';
 
 /**
  * 한/영 키워드 매칭 점수 계산 (0 ~ 1)
- * @param {string[]} queryTokens
- * @param {string} rawQueryLower
- * @param {{ summary?: string, timeLocation?: string, keywordsEn?: string[], keywordsKo?: string[] }} item
- * @returns {{ score: number, matchedKeywords: string[] }}
  */
 export function computeKeywordScore(queryTokens, rawQueryLower, item) {
     if (queryTokens.length === 0) return { score: 0, matchedKeywords: [] };
@@ -45,7 +43,6 @@ export function computeKeywordScore(queryTokens, rawQueryLower, item) {
     const kwTokenSet = new Set();
     const matchedKeywords = new Set();
 
-    // 1. 명시적 추출 키워드 (한/영) 매칭에 높은 가중치 부여
     let kwHits = 0;
     for (const kw of kwPool) {
         const kwLower = String(kw).toLowerCase().trim();
@@ -67,7 +64,6 @@ export function computeKeywordScore(queryTokens, rawQueryLower, item) {
         }
     }
 
-    // 2. 요약 본문 + 시간/장소 텍스트 보조 매칭 (English Name (한국어 원어) 병기 포착)
     const bodyText = `${item.summary || ''} ${item.timeLocation || ''}`.toLowerCase();
     let bodyHits = 0;
     for (const qt of queryTokens) {
@@ -78,7 +74,6 @@ export function computeKeywordScore(queryTokens, rawQueryLower, item) {
         }
     }
 
-    // 쿼리 토큰 수 대비 커버리지 정규화 (0 ~ 1)
     const denom = Math.max(1, Math.min(queryTokens.length, 6));
     const score = Math.min(1, (kwHits + bodyHits) / denom);
 
@@ -90,15 +85,10 @@ export function computeKeywordScore(queryTokens, rawQueryLower, item) {
 
 /**
  * 현재 LLM 컨텍스트 창에 이미 원문 그대로 포함되어 있을 최근 메시지의 시작 인덱스 추정
- * - `contextSize`와 `chat` 배열을 역방향으로 순회해 원문 노출 구간 산출
- * @param {any[]} chat
- * @param {number} [contextSize]
- * @returns {number} activeWindowStart (이 인덱스 이상은 현재 컨텍스트에 이미 노출됨)
  */
 export function estimateActiveWindowStart(chat, contextSize) {
     if (!Array.isArray(chat) || chat.length === 0) return 0;
 
-    // 시스템 프롬프트/캐릭터카드 여유분(~30%) 제외하고 실제 대화 이력이 차지할 수 있는 예산 추정
     const maxBudget = Number.isFinite(contextSize) && contextSize > 0
         ? Math.floor(contextSize * 0.65)
         : 3200;
@@ -119,8 +109,6 @@ export function estimateActiveWindowStart(chat, contextSize) {
 
 /**
  * 최근 대화에서 검색용 쿼리 문자열 추출
- * @param {any[]} chat
- * @returns {string}
  */
 export function buildSearchQueryFromChat(chat) {
     if (!Array.isArray(chat) || chat.length === 0) return '';
@@ -132,7 +120,6 @@ export function buildSearchQueryFromChat(chat) {
         const text = String(msg.mes || '').trim();
         if (!text) continue;
         recent.unshift(text);
-        // 최신 사용자 메시지가 충분히 길면 1~2개 턴만으로 정밀 검색
         if (msg.is_user && text.length >= 25 && recent.length >= 1) {
             break;
         }
@@ -141,42 +128,7 @@ export function buildSearchQueryFromChat(chat) {
 }
 
 /**
- * 상태 시트 텍스트 포맷팅 (영문(한국어) 병기 없는 순수 영문 간결 포맷 + 캐릭터/사용자 의상·소지품 분리 + 최신 Ducky 감정/관계 통찰)
- * @param {Record<string, any>} stateSheet
- * @param {Record<string, any> | null} [latestDucky]
- * @returns {string}
- */
-export function formatStateSheetBlock(stateSheet, latestDucky = null) {
-    if (!stateSheet) return '';
-
-    const rows = [];
-    if (stateSheet.location) rows.push(`- Location: ${stripParentheticalKorean(stateSheet.location)}`);
-    if (stateSheet.time) rows.push(`- Time: ${stripParentheticalKorean(stateSheet.time)}`);
-    if (stateSheet.charOutfit) rows.push(`- Character Outfit: ${stripParentheticalKorean(stateSheet.charOutfit)}`);
-    if (stateSheet.userOutfit) rows.push(`- User Outfit: ${stripParentheticalKorean(stateSheet.userOutfit)}`);
-    if (stateSheet.charInventory) {
-        rows.push(`- Character Inventory: ${stripParentheticalKorean(stateSheet.charInventory)}`);
-    }
-    if (stateSheet.userInventory) {
-        rows.push(`- User Inventory: ${stripParentheticalKorean(stateSheet.userInventory)}`);
-    }
-    if (!stateSheet.charInventory && !stateSheet.userInventory && stateSheet.inventory) {
-        rows.push(`- Inventory: ${stripParentheticalKorean(stateSheet.inventory)}`);
-    }
-    if (stateSheet.relationship) rows.push(`- Relationship: ${stripParentheticalKorean(stateSheet.relationship)}`);
-    if (stateSheet.goalsPromises) rows.push(`- Goals/Promises: ${stripParentheticalKorean(stateSheet.goalsPromises)}`);
-    if (latestDucky?.characterInsightEn) {
-        const emoji = latestDucky.emotionEmoji ? `${latestDucky.emotionEmoji} ` : '';
-        rows.push(`- Character Emotion/Dynamic: ${emoji}${stripParentheticalKorean(latestDucky.characterInsightEn)}`);
-    }
-    if (rows.length === 0) return '';
-    return `[Current State — Strictly reflect current outfits/inventories below; omitted items are no longer carried]\n${rows.join('\n')}`;
-}
-
-/**
- * 단일 기억/챕터 주입 라인 포맷팅 (영문(한국어) 괄호 병기 자동 제거 + Ducky 캐릭터 심리 통찰 병합)
- * @param {any} item
- * @returns {string}
+ * 단일 기억/챕터/감정 주입 라인 포맷팅
  */
 export function formatMemoryEntry(item) {
     if (item.type === 'ducky') {
@@ -197,7 +149,7 @@ export function formatMemoryEntry(item) {
 }
 
 /**
- * 한↔영 하이브리드 기억 검색 + 중복 제거 + 하드 토큰 상한 필터링 실행
+ * 한↔영 하이브리드 기억 검색 + DuckLore 분리 주입 + 조건부 동적 NPC 주입 실행
  * @param {any[]} chat
  * @param {{ contextSize?: number, isPreview?: boolean }} [options]
  */
@@ -213,10 +165,45 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
         };
     }
 
-    // 0. 매 생성 턴마다 완료된 왕복 대화 턴(1대화 = 유저1 + 캐릭터1) 기준으로 Ducky 감정 수명 감쇠 동기화
+    const maxValidMsgIndex = Array.isArray(chat) ? chat.length - 1 : -1;
+
+    // 0-A. 자가 치유(Self-Healing) 삭제 동기화 가드
+    const hasOutOfBoundsLore =
+        store.duckLore &&
+        ((Array.isArray(store.duckLore.npcs) &&
+            store.duckLore.npcs.some((n) => n && !n.is_manual && Number(n.first_seen_msg_id) > maxValidMsgIndex)) ||
+            (Array.isArray(store.duckLore.plots) &&
+                store.duckLore.plots.some((p) => p && !p.is_manual && Number(p.created_msg_id) > maxValidMsgIndex)) ||
+            (Array.isArray(store.duckLore.permanentChanges) &&
+                store.duckLore.permanentChanges.some(
+                    (c) => c && !c.is_manual && Number(c.created_msg_id) > maxValidMsgIndex,
+                )));
+
+    const hasOutOfBoundsData =
+        store.lastSummarizedIndex > maxValidMsgIndex ||
+        hasOutOfBoundsLore ||
+        store.memories.some((m) => Array.isArray(m?.msgRange) && Number(m.msgRange[1]) > maxValidMsgIndex) ||
+        store.chapters.some((c) => Array.isArray(c?.msgRange) && Number(c.msgRange[1]) > maxValidMsgIndex) ||
+        (Array.isArray(store.ducky) &&
+            store.ducky.some((e) => Array.isArray(e?.msgRange) && Number(e.msgRange[1]) > maxValidMsgIndex));
+
+    if (hasOutOfBoundsData && Array.isArray(chat)) {
+        await syncOnMessageDeleted(chat.length);
+    }
+
+    // 0-B. 완료된 왕복 대화 턴 기준 Ducky 수명 감쇠 동기화
     if (!options.isPreview) {
         await syncDuckyTurnDecay(chat);
     }
+
+    const isItemValidForCurrentChat = (item) => {
+        if (!item || item.muted || item.stale) return false;
+        if (Array.isArray(item.msgRange)) {
+            const [s, e] = [Number(item.msgRange[0]), Number(item.msgRange[1])];
+            if (s > maxValidMsgIndex || e > maxValidMsgIndex) return false;
+        }
+        return true;
+    };
 
     const queryRaw = buildSearchQueryFromChat(chat);
     const activeWindowStart = estimateActiveWindowStart(chat, options.contextSize);
@@ -228,7 +215,7 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
     }
     const queryUsed = queryRewritten ? `${queryRaw}\n${queryRewritten}` : queryRaw;
 
-    // 2. 쿼리 임베딩 생성 (RETRIEVAL_QUERY + 선택 차원 + L2 정규화)
+    // 2. 쿼리 임베딩 생성
     let queryVector = null;
     let queryEmbedError = null;
     if (settings.geminiApiKey && queryUsed) {
@@ -244,10 +231,14 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
     const queryTokens = tokenizeBilingual(queryUsed);
     const rawQueryLower = queryUsed.toLowerCase();
 
-    // 3. 정적 블록(프롬프트 캐시 보호): 현재 상태 시트 + <core_emotional_imprints>(핵심 감정 상위 2~3개 및 📌 고정 감정) + Pin 고정 기억
+    // 3. 상단 정적 블록(프롬프트 캐시 보호):
+    //    ① `<world_lore_and_plots>` (영구 설정 변화 전체 + 미해결 핵심 복선 상위 5개)
+    //    ② `<persona_anchors>` (초경량 말투·성격 앵커)
+    //    ③ `<core_emotional_imprints>` (핵심 감정 상위 2~3개 및 📌 고정 감정)
+    //    ④ `[Pinned Memories]` (📌 고정 기억)
     const pinnedItems = [
-        ...store.chapters.filter((c) => c.pinned && !c.muted),
-        ...store.memories.filter((m) => m.pinned && !m.muted),
+        ...store.chapters.filter((c) => c.pinned && isItemValidForCurrentChat(c)),
+        ...store.memories.filter((m) => m.pinned && isItemValidForCurrentChat(m)),
     ];
 
     const tokenBudget = settings.tokenBudgetCap;
@@ -255,25 +246,25 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
     const staticWrapperOverhead = await countTokens(`<${staticTag}>\n\n</${staticTag}>`);
     const pinHeaderOverhead = await countTokens('[Pinned Memories]\n');
 
-    let stateBlock = formatStateSheetBlock(store.stateSheet, null);
     const staticParts = [];
     let usedTokens = staticWrapperOverhead;
+    const selectedDebug = [];
 
-    if (stateBlock) {
-        const stateTokens = await countTokens(stateBlock);
-        const maxStateTokens = Math.max(0, tokenBudget - staticWrapperOverhead);
-        if (stateTokens > maxStateTokens && maxStateTokens > 0) {
-            stateBlock = truncateToTokenLimit(stateBlock, maxStateTokens).text;
-        }
-        if (stateBlock) {
-            staticParts.push(stateBlock);
-            usedTokens += await countTokens(stateBlock);
+    // 3-A. DuckLore `<world_lore_and_plots>` 상단 고정 배치
+    const worldLoreData = buildWorldLoreAndPlotsBlock(maxValidMsgIndex);
+    let worldLorePrompt = '';
+    let worldLoreTokens = 0;
+    if (worldLoreData.blockText) {
+        const loreTokens = (await countTokens(worldLoreData.blockText)) + 2;
+        if (usedTokens + loreTokens <= tokenBudget) {
+            staticParts.push(worldLoreData.blockText);
+            usedTokens += loreTokens;
+            worldLorePrompt = worldLoreData.blockText;
+            worldLoreTokens = loreTokens;
         }
     }
 
-    const selectedDebug = [];
-
-    // 3-A-2. 고착화 방지 ④ 초경량 말투·성격 앵커(<persona_anchors>): 상단 캐시 친화 영역(<core_emotional_imprints> 바로 위) 배치
+    // 3-B. 고착화 방지 ④ 초경량 말투·성격 앵커(`<persona_anchors>`)
     const personaAnchorBlock = formatPersonaAnchorsBlock();
     if (personaAnchorBlock) {
         const anchorTokens = (await countTokens(personaAnchorBlock)) + 2;
@@ -283,8 +274,8 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
         }
     }
 
-    // 3-B. 상단 고정 주입(캐시 친화): <persona_anchors> 바로 아래에 <core_emotional_imprints> 배치 (다양성 캡 + 성격 필터 지시문 + 핵심 감정 상위 2~3개 및 📌 고정 감정)
-    const coreDucky = selectCoreEmotionalImprints(3);
+    // 3-C. 상단 고정 핵심 감정(`<core_emotional_imprints>`)
+    const coreDucky = selectCoreEmotionalImprints(3, maxValidMsgIndex);
     if (coreDucky.blockText) {
         const coreTokens = (await countTokens(coreDucky.blockText)) + 2;
         if (usedTokens + coreTokens <= tokenBudget) {
@@ -312,6 +303,7 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
         }
     }
 
+    // 3-D. Pin 고정 기억
     if (pinnedItems.length > 0) {
         const pinLines = [];
         for (const item of pinnedItems) {
@@ -347,13 +339,16 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
     const staticText = staticBody ? `<${staticTag}>\n${staticBody}\n</${staticTag}>` : '';
     const staticTokens = staticText ? await countTokens(staticText) : 0;
 
-    // 4. 동적 기억 계층 분리:
-    //    - 최근 기억(recentMemoryCount, 기본 2개): 직전 대화 연속성 유지를 위해 우선 포함
-    //    - 오래된 기억 및 챕터 요약: 사용자 입력 임베딩(gemini-embedding-001) + 키워드 하이브리드 검색으로 관련 기억만 선별 주입
+    // 4. 동적 기억 계층 분리
     const eligibleEpisodic = store.memories
         .filter((m) => {
-            if (m.muted || m.pinned) return false;
-            if (m.compressedInto && store.chapters.some((c) => c.id === m.compressedInto && !c.muted && !c.stale)) {
+            if (!isItemValidForCurrentChat(m) || m.pinned) return false;
+            if (
+                m.compressedInto &&
+                store.chapters.some(
+                    (c) => c.id === m.compressedInto && isItemValidForCurrentChat(c) && (c.summary || '').length >= 30,
+                )
+            ) {
                 return false;
             }
             return true;
@@ -366,10 +361,17 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
     const olderEpisodic = eligibleEpisodic.slice(0, recentSliceStart);
 
     const excludedOverlapIds = [];
-    // 상단 <core_emotional_imprints>에 이미 포함된 감정을 제외한 나머지 활성 감정 기억을 하단 동적 RAG 후보에 편입
     const remainingActiveDucky = Array.isArray(store.ducky)
         ? store.ducky
-              .filter((e) => e && e.is_active && !e.is_resolved && !coreDucky.coreIds.has(e.id))
+              .filter(
+                  (e) =>
+                      e &&
+                      e.is_active &&
+                      !e.is_resolved &&
+                      !e.stale &&
+                      (!Array.isArray(e.msgRange) || Number(e.msgRange[1]) <= maxValidMsgIndex) &&
+                      !coreDucky.coreIds.has(e.id),
+              )
               .map((e) => {
                   const catMeta = DUCKY_CATEGORIES[normalizeDuckyCategory(e.category)];
                   return {
@@ -388,13 +390,13 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
 
     const ragCandidates = [
         ...store.chapters
-            .filter((c) => !c.muted && !c.pinned && !c.stale && (c.summary || '').length >= 30)
+            .filter((c) => !c.pinned && isItemValidForCurrentChat(c) && (c.summary || '').length >= 30)
             .map((c) => ({ ...c, type: 'chapter' })),
         ...olderEpisodic.map((m) => ({ ...m, type: 'episodic' })),
         ...remainingActiveDucky,
     ];
 
-    // 5. 오래된 기억 대상 한↔영 하이브리드 스코어링 (임베딩 코사인 유사도 + 한/영 키워드 매칭)
+    // 5. 오래된 기억 한↔영 하이브리드 스코어링
     const wVec = settings.vectorWeight;
     const wKw = settings.keywordWeight;
     const scoredOlder = [];
@@ -415,7 +417,6 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
             hasValidVector = true;
         }
 
-        // 벡터가 유효하면 가중 결합, API Key 미설정/임베딩 누락 시 키워드 점수로 폴백
         const finalScore = hasValidVector
             ? Number((wVec * vectorScore + wKw * kwRes.score).toFixed(4))
             : kwRes.score;
@@ -432,18 +433,17 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
         }
     }
 
-    // 점수 내림차순 정렬 → Top-K 추출
     scoredOlder.sort((a, b) => b.finalScore - a.finalScore);
     const topOlder = scoredOlder.slice(0, settings.topK);
 
-    // 6. 하드 토큰 상한선(최대 10,000 토큰) 내에서 최신 기억 우선 + 관련 오래된 기억(임베딩 검색) 순으로 할당
+    // 6. 하드 토큰 상한선 내 하단 동적 영역 할당
     const dynamicTag = settings.dynamicWrapperTag || 'recalled_memories';
     const wrapperOverhead = await countTokens(`<${dynamicTag}>\n\n</${dynamicTag}>`);
     let remainingBudget = Math.max(0, tokenBudget - staticTokens - wrapperOverhead);
 
     const dynamicSelected = [];
 
-    // 6-A. 최근 요약 기억 우선 할당 (가장 최근 것부터 예산 내 포함)
+    // 6-A. 최근 요약 기억 우선 할당
     for (let i = recentEpisodic.length - 1; i >= 0; i--) {
         const item = { ...recentEpisodic[i], type: 'episodic' };
         const line = formatMemoryEntry(item);
@@ -473,27 +473,74 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
         dynamicSelected.push({ ...entry, line, tokens: lineTokens });
     }
 
-    // 최종 합산 토큰이 하드 캡을 1토큰이라도 넘지 않도록 최하위 우선순위(오래된 저점수) 항목부터 보정
+    // 6-C. 조건부 동적 로어북 방식 (`<mentioned_npcs>`):
+    // 최근 2~3개 원문 메시지 또는 이번 턴 선택된 recalled_memories(한/영 본문 및 키워드)에 실제 언급된 활성 NPC만 추출!
+    // (미언급 시 NPC 주입 토큰 0)
+    const recalledScanTexts = [
+        ...dynamicSelected.map((e) => {
+            const kwKo = Array.isArray(e.item.keywordsKo) ? e.item.keywordsKo.join(' ') : '';
+            const kwEn = Array.isArray(e.item.keywordsEn) ? e.item.keywordsEn.join(' ') : '';
+            return `${e.item.summary || ''} ${kwKo} ${kwEn}`;
+        }),
+        ...pinnedItems.map((p) => `${p.summary || ''} ${(p.keywordsKo || []).join(' ')} ${(p.keywordsEn || []).join(' ')}`),
+    ];
+    const mentionedNpcsData = buildMentionedNpcsBlock({
+        recentChatMessages: chat,
+        recalledTexts: recalledScanTexts,
+        maxValidMsgIndex,
+    });
+
+    let mentionedNpcsPrompt = '';
+    let mentionedNpcsTokens = 0;
+    let activeMentionedNpcs = [];
+    if (mentionedNpcsData.blockText) {
+        const npcTokens = await countTokens(mentionedNpcsData.blockText);
+        if (staticTokens + npcTokens <= tokenBudget) {
+            mentionedNpcsPrompt = mentionedNpcsData.blockText;
+            mentionedNpcsTokens = npcTokens;
+            activeMentionedNpcs = mentionedNpcsData.matchedNpcs;
+        }
+    }
+
+    // 최종 합산 토큰이 하드 캡을 1토큰이라도 넘지 않도록 최하위 우선순위 항목부터 보정
     let dynamicText = '';
     let dynamicTokens = 0;
-    while (dynamicSelected.length > 0) {
-        const ordered = [...dynamicSelected].sort(
-            (a, b) => (a.item.msgRange?.[0] ?? 0) - (b.item.msgRange?.[0] ?? 0),
-        );
-        const candidateText = `<${dynamicTag}>\n${ordered.map((e) => e.line).join('\n')}\n</${dynamicTag}>`;
+
+    const composeDynamicCandidate = (selectedItems, npcPromptStr) => {
+        const blocks = [];
+        if (npcPromptStr) {
+            blocks.push(npcPromptStr);
+        }
+        if (selectedItems.length > 0) {
+            const ordered = [...selectedItems].sort(
+                (a, b) => (a.item.msgRange?.[0] ?? 0) - (b.item.msgRange?.[0] ?? 0),
+            );
+            blocks.push(`<${dynamicTag}>\n${ordered.map((e) => e.line).join('\n')}\n</${dynamicTag}>`);
+        }
+        return blocks.join('\n\n');
+    };
+
+    while (dynamicSelected.length > 0 || mentionedNpcsPrompt) {
+        const candidateText = composeDynamicCandidate(dynamicSelected, mentionedNpcsPrompt);
+        if (!candidateText) break;
         const measured = await countTokens(candidateText);
         if (staticTokens + measured <= tokenBudget) {
             dynamicText = candidateText;
             dynamicTokens = measured;
             break;
         }
-        dynamicSelected.pop();
+        if (dynamicSelected.length > 0) {
+            dynamicSelected.pop();
+        } else {
+            mentionedNpcsPrompt = '';
+            mentionedNpcsTokens = 0;
+            activeMentionedNpcs = [];
+        }
     }
 
-    // LLM 서사 흐름을 위해 선택된 기억은 시간 순(오름차순)으로 디버거에 기록
     dynamicSelected.sort((a, b) => (a.item.msgRange?.[0] ?? 0) - (b.item.msgRange?.[0] ?? 0));
 
-    // 회상 보너스(Recall Boost): RAG 검색으로 실제 하단 동적 프롬프트에 주입된 비고정 활성 감정의 남은 대화 수를 +3대화 연장 (최대 수명 캡 적용)
+    // 회상 보너스(Recall Boost)
     const dynamicallyInjectedDuckyIds = dynamicSelected
         .filter((entry) => entry.item.type === 'ducky' && !entry.item.is_pinned)
         .map((entry) => entry.item.id);
@@ -542,6 +589,15 @@ export async function retrieveMemoriesForTurn(chat, options = {}) {
         dynamicRole: settings.dynamicPromptRole,
         staticPrompt: staticText,
         dynamicPrompt: dynamicText,
+        worldLorePrompt,
+        worldLoreTokens,
+        worldLoreCounts: {
+            permanent: worldLoreData.permanentCount,
+            plots: worldLoreData.plotCount,
+        },
+        mentionedNpcsPrompt,
+        mentionedNpcsTokens,
+        mentionedNpcs: activeMentionedNpcs,
         excludedOverlapIds,
         recentCount: recentEpisodic.length,
         candidateCount: ragCandidates.length,

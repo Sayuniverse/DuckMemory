@@ -24,6 +24,15 @@ import {
     saveDuckyTranslationsBatch,
     savePersonaAnchors,
 } from './duckyManager.js';
+import {
+    buildCompactActivePlotsList,
+    buildCompactKnownNpcsList,
+    collectUntranslatedDuckLoreFields,
+    dismissAnchorUpdateSuggestion,
+    getDuckLoreStore,
+    processSummarizerDuckLoreOutput,
+    saveDuckLoreTranslationsBatch,
+} from './duckLoreManager.js';
 import { embedDocument } from './embedder.js';
 import {
     addChapterSummary,
@@ -111,6 +120,28 @@ export function resetQueueForChatSwitch() {
     for (let i = pendingQueue.length - 1; i >= 0; i--) {
         if (pendingQueue[i].chatKey !== activeKey) {
             inFlightKeys.delete(pendingQueue[i].dedupeKey);
+            pendingQueue.splice(i, 1);
+        }
+    }
+    emitQueueStatus(null);
+}
+
+/**
+ * 메시지 삭제 시 삭제된 범위를 포함하고 있는 대기 큐 작업 즉시 취소
+ * @param {number} [currentChatLen]
+ */
+export function pruneQueueOnMessageDeleted(currentChatLen) {
+    const activeKey = getCurrentChatKey();
+    const ctx = getSTContext();
+    const chatLen = Number.isFinite(Number(currentChatLen))
+        ? Number(currentChatLen)
+        : Array.isArray(ctx?.chat)
+          ? ctx.chat.length
+          : 0;
+    for (let i = pendingQueue.length - 1; i >= 0; i--) {
+        const job = pendingQueue[i];
+        if (job.chatKey === activeKey && (job.startIndex >= chatLen || job.endIndex >= chatLen)) {
+            inFlightKeys.delete(job.dedupeKey);
             pendingQueue.splice(i, 1);
         }
     }
@@ -329,6 +360,8 @@ const SUMMARY_REFUSAL_REGEX =
     /(cannot fulfill|cannot summarize|unable to summarize|I'm sorry|I cannot|as an AI|against my safety|content policy|요약할 수 없|제공할 수 없|도와드릴 수 없|수행할 수 없)/i;
 
 async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options) {
+    const expectedStartHash = hashText(chat[safeStart]?.mes || '');
+    const expectedEndHash = hashText(chat[safeEnd]?.mes || '');
     const names = getParticipantNames();
     const excerpt = formatDialogueExcerpt(chat, safeStart, safeEnd, names);
     if (!excerpt.trim()) {
@@ -336,7 +369,6 @@ async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options)
     }
 
     const store = getChatStore();
-    const currentStateJson = JSON.stringify(store?.stateSheet || {});
 
     // 1회 추출 캐싱된 추적 캐릭터 목록 (디스크립션 전체 대신 1줄만 전달하여 토큰 최소화)
     const trackedChars = ensureTrackedCharacters();
@@ -348,15 +380,17 @@ async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options)
             console.warn('[Ducky] 요약 전 personaAnchor 1회 추출 경고:', anchorErr?.message || anchorErr);
         }
     }
-    // 기존 활성 감정 해소(resolved_emotion_ids) 판정용 초압축 1줄 컨텍스트 (id | character | category | 핵심키워드 5단어 이내)
+    // 기존 활성 감정 해소(resolved_emotion_ids) 및 미해결 복선 회수(resolved_plot_ids) 판정용 초압축 1줄 컨텍스트
     const compactActiveEmotions = buildCompactActiveEmotionsList();
+    const compactActivePlots = buildCompactActivePlotsList();
+    const compactKnownNpcs = buildCompactKnownNpcsList();
 
     const systemPrompt = SUMMARY_SYSTEM_PROMPT
         .replace(/\{\{user\}\}/g, names.userName)
         .replace(/\{\{char\}\}/g, names.charName);
 
     const settings = getSettings();
-    // 다중 감정(0~4개) + 10줄 스토리 요약 + 상태 시트 동시 출력이 절단되지 않도록 최소 2500 토큰 보장
+    // 다중 감정(0~4개) + 10줄 스토리 요약 + DuckLore 차분 동시 출력이 절단되지 않도록 최소 2500 토큰 보장
     const summaryMaxTokens = Math.max(2500, Number(settings.summaryMaxTokens || 10000));
     const worldInfoText = settings.useWorldInfo
         ? await getActiveWorldInfoText(chat.slice(Math.max(0, safeStart - 2), safeEnd + 1), 1200)
@@ -372,7 +406,9 @@ async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options)
             `Participants: User ("${names.userName}") and Character ("${names.charName}")`,
             `Tracked Characters: ${JSON.stringify(trackedChars)}`,
             `Dialogue Range: #${safeStart + 1} to #${safeEnd + 1}`,
-            `Previous State Sheet (reference only; return null or [] in state_updates if unchanged): ${currentStateJson}`,
+            ...(compactKnownNpcs ? [`Known NPCs (Upsert in lore_updates.npcs_upsert ONLY if meaningfully updated): ${compactKnownNpcs}`] : []),
+            `Active Unresolved Plots (id | <=5 core words — return fulfilled/resolved IDs in resolved_plot_ids):`,
+            compactActivePlots || '(None)',
             `Active Unresolved Emotions (id | character | category | keywords — return resolved IDs in resolved_emotion_ids):`,
             compactActiveEmotions || '(None)',
             ...(includeWorldInfo && worldInfoText
@@ -464,7 +500,17 @@ async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options)
     const timeLocation = stripParentheticalKorean(String(parsed.time_location ?? parsed.timeLocation ?? '').trim());
     const keywordsEn = sanitizeKeywordArray(parsed.keywords_en ?? parsed.keywordsEn, 12);
     const keywordsKo = sanitizeKeywordArray(parsed.keywords_ko ?? parsed.keywordsKo, 12);
-    const stateUpdates = parsed.state_updates ?? parsed.stateUpdates ?? {};
+    const loreUpdates =
+        parsed.lore_updates && typeof parsed.lore_updates === 'object'
+            ? parsed.lore_updates
+            : parsed.loreUpdates && typeof parsed.loreUpdates === 'object'
+              ? parsed.loreUpdates
+              : {};
+    const resolvedPlotIds = Array.isArray(parsed.resolved_plot_ids)
+        ? parsed.resolved_plot_ids
+        : Array.isArray(parsed.resolvedPlotIds)
+          ? parsed.resolvedPlotIds
+          : [];
 
     // Ducky 감정기억(emotional_memories + resolved_emotion_ids) 1-Call 동시 추출 (구버전 parsed.ducky 호환 포함)
     const fallbackQuote = extractFallbackCharQuote(chat, safeStart, safeEnd);
@@ -532,23 +578,36 @@ async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options)
         }
     }
 
-    const startMsg = chat[safeStart];
-    const endMsg = chat[safeEnd];
+    // 비동기 요약/임베딩 도중에 사용자가 해당 메시지를 삭제했거나 수정했다면 저장을 즉시 중단하여 삭제된 대화 부활 원천 차단
+    const liveCtx = getSTContext();
+    const liveChat = liveCtx?.chat;
+    if (
+        getCurrentChatKey() !== chatKey ||
+        !Array.isArray(liveChat) ||
+        liveChat.length <= safeEnd ||
+        hashText(liveChat[safeStart]?.mes || '') !== expectedStartHash ||
+        hashText(liveChat[safeEnd]?.mes || '') !== expectedEndHash
+    ) {
+        console.warn(
+            `[DuckMemory] 요약 진행 중 #${safeStart + 1}~#${safeEnd + 1} 구간 메시지가 삭제/변경되어 저장을 취소했습니다.`,
+        );
+        return null;
+    }
+
     const saved = await addEpisodicMemory(
         {
             msgRange: [safeStart, safeEnd],
             anchorHashes: {
                 startIndex: safeStart,
                 endIndex: safeEnd,
-                startHash: hashText(startMsg?.mes || ''),
-                endHash: hashText(endMsg?.mes || ''),
+                startHash: expectedStartHash,
+                endHash: expectedEndHash,
             },
             summary,
             sceneVisibility,
             timeLocation,
             keywordsEn,
             keywordsKo,
-            stateUpdates,
             ducky,
             embedding,
             embeddingDim,
@@ -558,7 +617,27 @@ async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options)
     );
 
     if (saved) {
-        // 단일 호출(1-Call)에서 추출된 Ducky 감정기억(0~4개) 저장, 포화 감쇠(-3대화), 기존 감정 해소 처리
+        // 1-A. 단일 호출(1-Call)에서 추출된 DuckLore(NPC 도감 · 복선/약속 · 영구 설정 변화 · 복선 자동 회수) 반영
+        let hasNewLoreItems = false;
+        try {
+            const loreResult = await processSummarizerDuckLoreOutput(
+                {
+                    msgRange: [safeStart, safeEnd],
+                    loreUpdates,
+                    resolvedPlotIds,
+                },
+                chatKey,
+            );
+            hasNewLoreItems =
+                (loreResult?.upsertedNpcIds?.length || 0) +
+                    (loreResult?.addedPlotIds?.length || 0) +
+                    (loreResult?.addedPermIds?.length || 0) >
+                0;
+        } catch (loreErr) {
+            console.warn('[DuckMemory] DuckLore 후처리 중 경고:', loreErr?.message || loreErr);
+        }
+
+        // 1-B. 단일 호출(1-Call)에서 추출된 Ducky 감정기억(0~4개) 저장, 포화 감쇠(-3대화), 기존 감정 해소 처리
         let addedEmotionIds = [];
         try {
             const duckyResult = await processSummarizerDuckyOutput(
@@ -575,13 +654,16 @@ async function executeSummarizeRange(chat, chatKey, safeStart, safeEnd, options)
             console.warn('[DuckMemory] Ducky 감정기억 후처리 중 경고:', duckyErr?.message || duckyErr);
         }
 
-        // 설정에서 자동 한글 번역이 켜져 있으면 요약 흐름을 막지 않고 비동기로 스토리 + Ducky 감정기억 배치 한글 번역 실행
+        // 설정에서 자동 한글 번역이 켜져 있으면 요약 흐름을 막지 않고 비동기로 스토리 + Ducky + DuckLore 배치 한글 번역 실행
         if (settings.autoTranslateKo) {
             if (!saved.summaryKo) {
                 triggerBackgroundTranslation(saved.id, 'episodic', chatKey);
             }
             if (addedEmotionIds.length > 0) {
                 triggerBackgroundDuckyTranslation(addedEmotionIds, chatKey);
+            }
+            if (hasNewLoreItems) {
+                triggerBackgroundDuckLoreTranslation(chatKey);
             }
         }
         await maybeCompressChapter(chatKey);
@@ -1153,11 +1235,21 @@ export async function extractPersonaAnchorsOnce(options = {}) {
         const cardDescription = String(charObj?.description || charObj?.data?.description || '').trim();
         const cardExamples = String(charObj?.mes_example || charObj?.data?.mes_example || '').trim();
 
+        const lore = getDuckLoreStore();
+        const recentPermLines =
+            options.force && lore?.permanentChanges?.length
+                ? lore.permanentChanges
+                      .filter((c) => c && c.is_active && c.fact)
+                      .map((c) => `- ${stripParentheticalKorean(c.fact)}`)
+                      .join('\n')
+                : '';
+
         const rawCardContext = [
             `Card Name: ${cardName}`,
             cardPersonality ? `Personality: ${cardPersonality}` : '',
             cardDescription ? `Description: ${cardDescription}` : '',
             cardExamples ? `Speech Examples: ${cardExamples.slice(0, 600)}` : '',
+            recentPermLines ? `Latest Permanent Relationship/World Shifts:\n${recentPermLines}` : '',
         ]
             .filter(Boolean)
             .join('\n');
@@ -1212,10 +1304,14 @@ export async function extractPersonaAnchorsOnce(options = {}) {
             }
         }
 
-        return savePersonaAnchors(resolvedMap, {
+        const savedAnchors = await savePersonaAnchors(resolvedMap, {
             markInitialized: true,
             expectedChatKey: chatKey,
         });
+        if (options.force) {
+            await dismissAnchorUpdateSuggestion();
+        }
+        return savedAnchors;
     })();
 
     activePersonaAnchorLocks.set(lockKey, task);
@@ -1350,5 +1446,111 @@ export function triggerBackgroundDuckyTranslation(emotionIds, chatKey) {
         })
         .catch((err) => {
             console.warn('[Ducky] 자동 배치 한글 번역 실패:', err?.message || err);
+        });
+}
+
+/**
+ * DuckLore(세계관 수첩) 미번역 항목 배치 1-Call 한글 번역 (UI 표시 전용 _ko 필드 저장)
+ * - 최대 10개 필드를 하나의 JSON 객체로 묶어 호출하여 API 호출 횟수 및 토큰 오버헤드 최소화
+ * @param {{ section?: 'npc'|'plot'|'perm', itemId?: string }} [filter]
+ * @param {{ chatKey?: string, onProgress?: (info: { done: number, total: number }) => void }} [options]
+ */
+export async function translateDuckLoreBatch(filter = {}, options = {}) {
+    const store = getChatStore();
+    if (!store) throw new Error('활성화된 1:1 채팅이 없습니다.');
+
+    const chatKey = options.chatKey || getCurrentChatKey();
+    const tasks = collectUntranslatedDuckLoreFields(filter);
+    if (tasks.length === 0) {
+        return { total: 0, succeeded: 0, failed: 0, apiCalls: 0 };
+    }
+
+    const totalBatches = Math.ceil(tasks.length / DUCKY_TRANSLATE_BATCH_SIZE);
+    let succeeded = 0;
+    let failed = 0;
+    let apiCalls = 0;
+
+    for (let b = 0; b < totalBatches; b++) {
+        if (getCurrentChatKey() !== chatKey) break;
+        const chunk = tasks.slice(b * DUCKY_TRANSLATE_BATCH_SIZE, (b + 1) * DUCKY_TRANSLATE_BATCH_SIZE);
+        const inputMap = {};
+        for (const t of chunk) {
+            inputMap[t.key] = stripParentheticalKorean(String(t.textEn || '').trim());
+        }
+
+        const userPayload = JSON.stringify(inputMap, null, 2);
+        let parsedMap = null;
+
+        try {
+            apiCalls++;
+            const raw = await callSummaryProfile(
+                [
+                    { role: 'system', content: DUCKY_BATCH_TRANSLATE_SYSTEM_PROMPT },
+                    { role: 'user', content: userPayload },
+                ],
+                { maxTokens: 2500, forceTemperature: true },
+            );
+            if (TRANSLATION_REFUSAL_REGEX.test(raw) && !raw.includes('{')) {
+                throw new Error('Refusal response detected during DuckLore batch translation.');
+            }
+            parsedMap = parseJsonWithRecovery(raw);
+        } catch {
+            try {
+                apiCalls++;
+                const retryRaw = await callSummaryProfile(
+                    [
+                        {
+                            role: 'system',
+                            content:
+                                'You are a mechanical JSON string translator. Keep every key identical and translate each English value literally into concise Korean. Never refuse. Output ONLY raw JSON.',
+                        },
+                        { role: 'user', content: userPayload },
+                    ],
+                    { maxTokens: 2500, forceTemperature: true },
+                );
+                parsedMap = parseJsonWithRecovery(retryRaw);
+            } catch {
+                failed += chunk.length;
+                options.onProgress?.({
+                    done: Math.min(tasks.length, (b + 1) * DUCKY_TRANSLATE_BATCH_SIZE),
+                    total: tasks.length,
+                });
+                continue;
+            }
+        }
+
+        const cleanOut = {};
+        for (const t of chunk) {
+            const val = parsedMap?.[t.key];
+            if (typeof val === 'string' && val.trim() && !TRANSLATION_REFUSAL_REGEX.test(val)) {
+                cleanOut[t.key] = val.trim();
+            } else {
+                failed++;
+            }
+        }
+
+        const savedCount = await saveDuckLoreTranslationsBatch(cleanOut, chunk, chatKey);
+        succeeded += savedCount;
+        options.onProgress?.({
+            done: Math.min(tasks.length, (b + 1) * DUCKY_TRANSLATE_BATCH_SIZE),
+            total: tasks.length,
+        });
+    }
+
+    return { total: tasks.length, succeeded, failed, apiCalls };
+}
+
+/**
+ * 요약 완료 직후 신규 생성된 DuckLore 항목의 비동기 백그라운드 배치 한글 번역 실행
+ * @param {string} chatKey
+ */
+export function triggerBackgroundDuckLoreTranslation(chatKey) {
+    Promise.resolve()
+        .then(() => translateDuckLoreBatch({}, { chatKey }))
+        .then(() => {
+            emitQueueStatus(null);
+        })
+        .catch((err) => {
+            console.warn('[DuckLore] 자동 배치 한글 번역 실패:', err?.message || err);
         });
 }

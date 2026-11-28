@@ -212,41 +212,149 @@ export async function retryWithBackoff(fn, options = {}) {
 }
 
 /**
- * 문자열 내 리터럴 줄바꿈을 JSON 이스케이프(\n)로 복구
+ * 고온(Temp 0.95) 거친 커뮤니티 대사 등에서 자주 발생하는
+ * JSON 문자열 내부의 이스케이프 안 된 큰따옴표("), 생 줄바꿈(\n), 탭(\t)을 문맥 기반으로 안전 복구
  * @param {string} jsonStr
  * @returns {string}
  */
-function escapeRawNewlinesInJsonStrings(jsonStr) {
-    let out = '';
+export function repairUnescapedQuotesAndNewlinesInJson(jsonStr) {
+    if (typeof jsonStr !== 'string' || !jsonStr) return '';
+
+    // 컨테이너 스택: 'obj' | 'arr'
+    // 객체 내부에서 현재 문자열이 key 위치인지 value 위치인지 추적하여 내부 인용부호("...")를 정확히 판별
+    const stack = [];
+    let expectingKey = false;
     let inString = false;
+    let stringIsKey = false;
     let escaped = false;
+    let out = '';
+
+    const nextNonWs = (fromIdx) => {
+        for (let k = fromIdx; k < jsonStr.length; k++) {
+            const c = jsonStr[k];
+            if (c !== ' ' && c !== '\t' && c !== '\r' && c !== '\n') {
+                return { ch: c, idx: k };
+            }
+        }
+        return { ch: '', idx: jsonStr.length };
+    };
+
+    const looksLikeValidAfterValueComma = (commaIdx, containerType) => {
+        const afterComma = nextNonWs(commaIdx + 1);
+        if (!afterComma.ch) return true; // 잘린 JSON 끝
+        if (containerType === 'obj') {
+            // 객체에서 쉼표 뒤에는 반드시 다음 key("...") 또는 닫는 중괄호(}, 후행 쉼표)만 올 수 있음
+            if (afterComma.ch === '}') return true;
+            if (afterComma.ch !== '"') return false;
+            // 다음 따옴표 닫힌 뒤 콜론(:)이 나오는지 확인 (예: "comments": ... vs "병신", 이지랄)
+            let p = afterComma.idx + 1;
+            while (p < jsonStr.length) {
+                const c = jsonStr[p];
+                if (c === '\\') {
+                    p += 2;
+                    continue;
+                }
+                if (c === '"') {
+                    const afterKey = nextNonWs(p + 1);
+                    return afterKey.ch === ':' || afterKey.ch === '';
+                }
+                if (c === '\n' || c === '\r') return false;
+                p++;
+            }
+            return true; // 토큰 절단으로 키 도중에 끝난 경우
+        }
+        // 배열에서는 다음 값 시작 토큰 허용
+        return /^["{\[\]tfn0-9-]$/.test(afterComma.ch);
+    };
 
     for (let i = 0; i < jsonStr.length; i++) {
         const ch = jsonStr[i];
+
         if (inString) {
             if (escaped) {
                 out += ch;
                 escaped = false;
-            } else if (ch === '\\') {
+                continue;
+            }
+            if (ch === '\\') {
                 out += ch;
                 escaped = true;
-            } else if (ch === '"') {
-                out += ch;
-                inString = false;
-            } else if (ch === '\n') {
-                out += '\\n';
-            } else if (ch === '\r') {
-                // ignore CR
-            } else if (ch === '\t') {
-                out += '\\t';
-            } else {
-                out += ch;
+                continue;
             }
+            if (ch === '\n') {
+                out += '\\n';
+                continue;
+            }
+            if (ch === '\r') {
+                continue;
+            }
+            if (ch === '\t') {
+                out += '\\t';
+                continue;
+            }
+            if (ch === '"') {
+                const next = nextNonWs(i + 1);
+                const container = stack[stack.length - 1] || 'obj';
+                let isClosingQuote = false;
+
+                if (!next.ch) {
+                    isClosingQuote = true;
+                } else if (stringIsKey) {
+                    isClosingQuote = next.ch === ':';
+                } else if (
+                    (container === 'obj' && next.ch === '}') ||
+                    (container === 'arr' && next.ch === ']')
+                ) {
+                    isClosingQuote = true;
+                } else if (next.ch === ',') {
+                    isClosingQuote = looksLikeValidAfterValueComma(next.idx, container);
+                }
+
+                if (isClosingQuote) {
+                    out += '"';
+                    inString = false;
+                    if (stringIsKey) {
+                        expectingKey = false;
+                    }
+                } else {
+                    out += '\\"';
+                }
+                continue;
+            }
+            out += ch;
+            continue;
+        }
+
+        // 문자열 외부
+        if (ch === '{') {
+            stack.push('obj');
+            expectingKey = true;
+            out += ch;
+        } else if (ch === '[') {
+            stack.push('arr');
+            expectingKey = false;
+            out += ch;
+        } else if (ch === '}' || ch === ']') {
+            stack.pop();
+            expectingKey = false;
+            out += ch;
+        } else if (ch === ',') {
+            if (stack[stack.length - 1] === 'obj') {
+                expectingKey = true;
+            }
+            out += ch;
+        } else if (ch === ':') {
+            expectingKey = false;
+            out += ch;
+        } else if (ch === '"') {
+            inString = true;
+            stringIsKey = stack[stack.length - 1] === 'obj' && expectingKey;
+            out += ch;
         } else {
-            if (ch === '"') inString = true;
             out += ch;
         }
     }
+
     return out;
 }
 
@@ -300,7 +408,7 @@ function recoverFieldsFromPartialJson(text) {
                 depth--;
                 if (depth === 0 && objStart !== -1) {
                     try {
-                        const repairedSlice = escapeRawNewlinesInJsonStrings(text.slice(objStart, i + 1)).replace(
+                        const repairedSlice = repairUnescapedQuotesAndNewlinesInJson(text.slice(objStart, i + 1)).replace(
                             /,\s*([}\]])/g,
                             '$1',
                         );
@@ -323,20 +431,12 @@ function recoverFieldsFromPartialJson(text) {
         time_location: extractString('time_location'),
         keywords_en: extractArray('keywords_en'),
         keywords_ko: extractArray('keywords_ko'),
-        state_updates: {
-            location: extractString('location'),
-            time: extractString('time'),
-            char_outfit: extractString('char_outfit'),
-            user_outfit: extractString('user_outfit'),
-            char_inventory: extractString('char_inventory'),
-            user_inventory: extractString('user_inventory'),
-            inventory: extractString('inventory'),
-            inventory_changes: extractArray('inventory_changes'),
-            relationship: extractString('relationship'),
-            relationship_status: extractString('relationship_status'),
-            goals_promises: extractString('goals_promises'),
-            active_goals_or_promises: extractArray('active_goals_or_promises'),
+        lore_updates: {
+            npcs_upsert: [],
+            new_plots: [],
+            new_permanent_changes: [],
         },
+        resolved_plot_ids: extractArray('resolved_plot_ids'),
         emotional_memories: recoveredEmotions,
         resolved_emotion_ids: extractArray('resolved_emotion_ids'),
     };
@@ -356,12 +456,11 @@ export function parseJsonWithRecovery(rawText) {
         throw new Error('LLM 응답이 비어 있습니다.');
     }
 
-    // 1. 추론 태그(<think>/<thought>) 및 코드펜스 제거
+    // 1. 추론 태그(<think>/<thought>) 및 코드펜스 제거 (주의: 유니코드 곡선 따옴표 “ ”는 문자열 내부 대사에서 안전하므로 무차별 치환 대신 구조 복구 단계에서 처리)
     let cleaned = rawText
         .replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, '')
         .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
         .replace(/```(?:json)?/gi, '')
-        .replace(/[\u201C\u201D]/g, '"')
         .replace(/[\u2018\u2019]/g, "'")
         .trim();
 
@@ -392,8 +491,9 @@ export function parseJsonWithRecovery(rawText) {
         }
     }
 
-    // 4. 2차 자동 복구 (문자열 내부 개행 이스케이프 + 후행 쉼표 제거 + 따옴표 없는 키 보정)
-    const repaired = escapeRawNewlinesInJsonStrings(candidate)
+    // 4. 2차 자동 복구 (문자열 내부 미이스케이프 따옴표·개행 복구 + 후행 쉼표 제거 + 따옴표 없는 키 보정)
+    const normalizedSmartQuotes = candidate.replace(/[\u201C\u201D]/g, '"');
+    const repaired = repairUnescapedQuotesAndNewlinesInJson(normalizedSmartQuotes)
         .replace(/,\s*([}\]])/g, '$1')
         .replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":');
     try {

@@ -18,18 +18,28 @@ import {
     DUCKBOARD_MORE_COMMENTS_SYSTEM_PROMPT,
     DUCKBOARD_REPLY_SYSTEM_PROMPT,
 } from './constants.js';
+import { buildDuckLoreContextForBoard, cacheNpcBoardNick } from './duckLoreManager.js';
 import { DUCKY_CATEGORIES, ensureTrackedCharacters, getPersonaAnchors, normalizeDuckyCategory } from './duckyManager.js';
 import { getChatStore, normalizeSceneVisibility, saveChatStore } from './memoryManager.js';
 import { getSettings } from './settings.js';
 import {
     getActiveWorldInfoText,
+    getConnectionProfiles,
+    getConnectionRequestService,
     getCurrentChatKey,
     getParticipantNames,
     getSTContext,
     isOneToOneChat,
 } from './stBridge.js';
-import { callSummaryProfile, setAutoDuckBoardChainingListener } from './summarizer.js';
-import { clampNumber, generateId, parseJsonWithRecovery } from './utils.js';
+import { extractResponseText, setAutoDuckBoardChainingListener } from './summarizer.js';
+import {
+    clampNumber,
+    generateId,
+    parseJsonWithRecovery,
+    repairUnescapedQuotesAndNewlinesInJson,
+} from './utils.js';
+
+export const DUCKBOARD_FORCED_TEMPERATURE = 0.95;
 
 export const POSTS_PER_PAGE = 10;
 /** 하위 호환용 상수 (UI에서 개념글 필터는 완전 제거됨) */
@@ -45,6 +55,139 @@ export const AUTO_CHAIN_LOADING_TEXT = '자동 요약 연동 새 글 생성 중.
 let activeBoardRefreshChatKey = null;
 let activeBoardRefreshMode = null; // 'auto' | 'mode_a' | 'mode_b' | null
 let onBoardUpdatedUIHook = null;
+
+/**
+ * DuckBoard 전용 연결 프로필 ID 해석 및 DuckMemory 프로필 자동 안전 폴백
+ * - duckBoardProfileId가 없거나, 비어 있거나("DuckMemory 프로필과 동일"), 삭제된 프로필 ID를 가리키는 경우
+ *   오류를 발생시키지 않고 자동으로 summaryProfileId(DuckMemory 연결 프로필)로 안전 폴백함
+ * @param {string} [overrideProfileId]
+ * @returns {{ profileId: string, usedFallback: boolean, profileName: string }}
+ */
+export function resolveDuckBoardProfileId(overrideProfileId) {
+    const settings = getSettings();
+    const profiles = getConnectionProfiles();
+    const byId = new Map(profiles.map((p) => [p.id, p]));
+
+    const rawBoardId =
+        overrideProfileId !== undefined
+            ? String(overrideProfileId ?? '').trim()
+            : String(settings.duckBoardProfileId ?? '').trim();
+
+    if (rawBoardId && byId.has(rawBoardId)) {
+        return {
+            profileId: rawBoardId,
+            usedFallback: false,
+            profileName: byId.get(rawBoardId).name || rawBoardId,
+        };
+    }
+
+    const fallbackSummaryId = String(settings.summaryProfileId ?? '').trim();
+    if (fallbackSummaryId && byId.has(fallbackSummaryId)) {
+        return {
+            profileId: fallbackSummaryId,
+            usedFallback: Boolean(rawBoardId && rawBoardId !== fallbackSummaryId),
+            profileName: byId.get(fallbackSummaryId).name || fallbackSummaryId,
+        };
+    }
+
+    return {
+        profileId: '',
+        usedFallback: Boolean(rawBoardId),
+        profileName: '',
+    };
+}
+
+/**
+ * DuckBoard 전용 비차단 LLM 요청 헬퍼 (summarizer.js의 Temp 0.1 파이프라인과 100% 격리)
+ * - 프로필: DuckBoard 전용 프로필 우선, 미설정·삭제 시 DuckMemory 프로필로 안전 폴백
+ * - Temperature: duckBoardForceTemperature ON(기본값) 시 어떤 프로필이든 temperature: 0.95 강제 덮어쓰기,
+ *   OFF 시 temperature 오버라이드 없이 선택한 DuckBoard 연결 프로필 프리셋 설정을 그대로 사용
+ * @param {Array<{ role: 'system'|'user'|'assistant', content: string }>} messages
+ * @param {{ profileId?: string, maxTokens?: number, forceTemperature?: boolean }} [options]
+ * @returns {Promise<string>}
+ */
+export async function callDuckBoardProfile(messages, options = {}) {
+    const settings = getSettings();
+    const { profileId } = resolveDuckBoardProfileId(options.profileId);
+
+    if (!profileId) {
+        throw new Error(
+            'DuckBoard용 연결 프로필(또는 기본 DuckMemory 연결 프로필)이 선택되지 않았습니다. [설정] 탭에서 연결 프로필을 선택해 주세요.',
+        );
+    }
+
+    const requestService = getConnectionRequestService();
+    if (!requestService || typeof requestService.sendRequest !== 'function') {
+        throw new Error(
+            'ConnectionManagerRequestService를 사용할 수 없습니다. SillyTavern 1.19.1 이상 및 Connection Manager 활성화 여부를 확인해 주세요.',
+        );
+    }
+
+    const maxTokens = options.maxTokens ?? Math.max(3500, Math.min(10000, Number(settings.summaryMaxTokens) || 5000));
+    const forceTemp =
+        options.forceTemperature !== undefined
+            ? Boolean(options.forceTemperature)
+            : Boolean(settings.duckBoardForceTemperature);
+
+    const customOptions = {
+        stream: false,
+        extractData: true,
+        includePreset: !forceTemp,
+        includeInstruct: false,
+    };
+
+    const overridePayload = forceTemp ? { temperature: DUCKBOARD_FORCED_TEMPERATURE } : {};
+
+    const response = await requestService.sendRequest(
+        profileId,
+        messages,
+        maxTokens,
+        customOptions,
+        overridePayload,
+    );
+
+    const text = extractResponseText(response);
+    if (!text.trim()) {
+        throw new Error('DuckBoard 연결 프로필에서 빈 응답이 반환되었습니다 (검열/네트워크 오류 가능).');
+    }
+    return text;
+}
+
+/**
+ * 설정 화면의 [DuckBoard 연결 테스트] 전용 호출
+ * @param {string} [profileIdOverride]
+ * @param {boolean} [forceTempOverride]
+ */
+export async function testDuckBoardProfileConnection(profileIdOverride, forceTempOverride) {
+    const start = Date.now();
+    const resolved = resolveDuckBoardProfileId(profileIdOverride);
+    const useForceTemp =
+        forceTempOverride !== undefined
+            ? Boolean(forceTempOverride)
+            : Boolean(getSettings().duckBoardForceTemperature);
+
+    const raw = await callDuckBoardProfile(
+        [
+            { role: 'system', content: 'Return ONLY valid JSON: {"ok": true, "mode": "duckboard"}' },
+            { role: 'user', content: 'Ping test.' },
+        ],
+        {
+            profileId: profileIdOverride,
+            maxTokens: 60,
+            forceTemperature: useForceTemp,
+        },
+    );
+
+    return {
+        ok: true,
+        profileId: resolved.profileId,
+        profileName: resolved.profileName,
+        usedFallback: resolved.usedFallback,
+        forcedTemp: useForceTemp ? DUCKBOARD_FORCED_TEMPERATURE : null,
+        rawPreview: raw.trim().slice(0, 120),
+        elapsedMs: Date.now() - start,
+    };
+}
 
 /**
  * 백그라운드 2단계 체이닝 완료 시 UI 자동 갱신 콜백 등록
@@ -170,9 +313,12 @@ export function inferWorldCategoriesFromSetting(hintText = '') {
     const store = getChatStore();
     const names = getParticipantNames();
     const charObj = ctx?.characters?.[ctx?.characterId] || {};
+    const latestLoc = String(store?.memories?.at(-1)?.timeLocation || '').trim();
+    const permHints = (store?.duckLore?.permanentChanges || []).map((c) => c?.fact || '').join(' ');
     const combined = [
         hintText,
-        store?.stateSheet?.location || '',
+        latestLoc,
+        permHints,
         charObj?.description || charObj?.data?.description || '',
         charObj?.scenario || charObj?.data?.scenario || '',
     ]
@@ -181,32 +327,32 @@ export function inferWorldCategoriesFromSetting(hintText = '') {
 
     if (/호그와트|hogwarts|마법학교|기숙사|머글|슬리데린|그리핀도르|마법사|wizard|magic academy/.test(combined)) {
         return {
-            galleryName: '마법학교 커뮤니티',
-            categories: ['잡담', '기숙사', '수업/마법', '머글세계', '고민/질문', '목격/썰'],
+            galleryName: '마법학교 마이너 갤러리',
+            categories: ['잡담', '기숙사키배', '사건/사고', '저격/찌라시', '망상/주접', '속보'],
         };
     }
     if (/첩보|요원|특무|기관|작전|암살|스파이|보안국|agent|espionage|intelligence|classified/.test(combined)) {
         return {
-            galleryName: '현장요원 익명 게시판',
-            categories: ['잡담', '현장썰', '장비/정보', '임무고민', '민간인관찰', '속보'],
+            galleryName: '현장요원 익명 뒷담판',
+            categories: ['잡담', '현장사고', '저격/찌라시', '장비/내부고발', '광기/주접', '속보'],
         };
     }
     if (/길드|던전|헌터|마탑|모험가|성기사|마왕|용사|guild|dungeon|hunter|mana/.test(combined)) {
         return {
-            galleryName: '모험가 길드 게시판',
-            categories: ['잡담', '길드/파티', '던전/장비', '의뢰고민', '목격/썰', '속보'],
+            galleryName: '모험가 길드 마이너 갤러리',
+            categories: ['잡담', '길드저격', '던전사고', '찌라시/이슈', '주접/망상', '속보'],
         };
     }
     if (/고등학교|대학교|학식|동아리|캠퍼스|중학교|학생회|학원|school|campus|university/.test(combined)) {
         return {
-            galleryName: '에브리캠퍼스 커뮤니티',
-            categories: ['잡담', '수업/시험', '동아리', '연애/고민', '목격/썰', '유머'],
+            galleryName: '에브리캠퍼스 익명판',
+            categories: ['잡담', '저격/폭로', '사건/사고', '연애/치정', '주접/망상', '유머'],
         };
     }
-    const loc = String(store?.stateSheet?.location || '').trim();
+    const loc = String(store?.memories?.at(-1)?.timeLocation || '').trim();
     return {
-        galleryName: loc ? `${loc} 커뮤니티` : `${names.charName} 세계관 커뮤니티`,
-        categories: ['잡담', '썰/목격', '연애/고민', '질문', '유머', '이슈'],
+        galleryName: loc ? `${loc} 마이너 갤러리` : `${names.charName} 세계관 마이너 갤러리`,
+        categories: ['잡담', '저격/이슈', '사건/사고', '썰/목격', '유머', '찌라시'],
     };
 }
 
@@ -379,8 +525,9 @@ export function buildDuckBoardContext(options = {}) {
     const refreshMode = triggerSource === 'manual' ? manualMode : 'auto';
 
     const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const maxValidIdx = chat.length - 1;
     const validMemories = (store?.memories || [])
-        .filter((m) => !m.muted && m.summary)
+        .filter((m) => !m.muted && !m.stale && m.summary && (!Array.isArray(m.msgRange) || m.msgRange[1] <= maxValidIdx))
         .sort((a, b) => (a.msgRange?.[0] ?? 0) - (b.msgRange?.[0] ?? 0));
 
     // 요약 선택 개수: 모드 B는 최신 요약 1개만 전달(토큰 절감 & 중복 방지), auto 및 모드 A는 최신 1~2개 전달
@@ -444,12 +591,20 @@ export function buildDuckBoardContext(options = {}) {
         }
     }
 
-    const stateSheet = store?.stateSheet || {};
+    // DuckLore 초경량 컨텍스트 결합 (영구 설정 변화 + 비공개 제외 공개 복선만 + 활성 NPC 로스터)
+    const loreContext = buildDuckLoreContextForBoard(maxValidIdx);
 
-    // Ducky 현재 활성 감정 상위 3개 (중요도 내림차순 -> 최신순)
+    // Ducky 현재 활성 감정 상위 3개 (삭제/stale 구간 배제, 중요도 내림차순 -> 최신순)
     const activeDuckyTop3 = Array.isArray(store?.ducky)
         ? [...store.ducky]
-              .filter((e) => e && e.is_active && !e.is_resolved)
+              .filter(
+                  (e) =>
+                      e &&
+                      e.is_active &&
+                      !e.is_resolved &&
+                      !e.stale &&
+                      (!Array.isArray(e.msgRange) || e.msgRange[1] <= maxValidIdx),
+              )
               .sort((a, b) => {
                   const impDiff = (Number(b.importance) || 0) - (Number(a.importance) || 0);
                   if (impDiff !== 0) return impDiff;
@@ -522,7 +677,11 @@ export function buildDuckBoardContext(options = {}) {
         sceneVisibility,
         isPrivateScene,
         publicTurnCount,
-        stateSheet,
+        loreContext,
+        permanentChangesLines: loreContext.permanentLines,
+        publicPlotLines: loreContext.publicPlotLines,
+        activeNpcs: loreContext.activeNpcs,
+        npcRosterLines: loreContext.npcRosterLines,
         recentSummaries,
         recentSummaryText,
         throwbackSummaries,
@@ -536,35 +695,36 @@ export function buildDuckBoardContext(options = {}) {
         recentTitlesToAvoid,
         avoidTitleLimit,
         charAppearRate: settings.duckBoardCharAppearRate ?? 15,
+        npcCameoRate: settings.duckBoardNpcCameoRate ?? 20,
     };
 }
 
 /**
- * 모드별 최상단 핵심 지시문 생성 (auto vs manual 모드 A vs manual 모드 B)
+ * 모드별 최상단 핵심 지시문 생성 (auto vs manual 모드 A vs manual 모드 B — 무필터 고자극·헛소문 트위스트 반영)
  */
 function buildModeTopDirective(ctxData) {
     const { refreshMode, sceneVisibility, isPrivateScene, names } = ctxData;
 
     if (refreshMode === 'mode_a') {
         return [
-            `[MANUAL REFRESH MODE A — TOP-PRIORITY LOCATION TRANSITION & PRIVACY SELF-CHECK]`,
-            `1. 먼저 아래 [latest_unsummarized_turns]의 현재 물리적 공간과 제3자 목격 가능성을 스스로 판별하라. (직전 요약이 PUBLIC이었더라도 방금 대화에서 집·개인 방·단둘뿐인 밀실로 이동했을 수 있고, 반대로 사적인 공간에서 공개 장소로 나왔을 수도 있다.)`,
-            `2. 공개된 공간(PUBLIC / SEMI_PUBLIC)이라면 [latest_unsummarized_turns] 원문의 구체적 디테일을 살린 생생한 목격담·루머·댓글 팩트체크를 작성하라.`,
-            `3. 만약 사적인 공간(PRIVATE: 집 안, 방 안, 단둘의 비밀 대화/고백/다툼 등)으로 이동했다면, 일반 제3자 글쓴이는 해당 원문의 사실을 절대 알 수 없으므로 직접 언급을 엄격히 금지하고, 오직 ① 동일 세계관/직군의 유사 경험 평행 글, ② 감정 공명 글, ③ 외부에서 관찰 가능한 간접 여파 추측만 작성하라. ("${names.charName}" 고정닉 등판이 ENABLED인 경우에만 정체를 숨긴 익명 고민/댓글 허용)`,
+            `[MANUAL REFRESH MODE A — TOP-PRIORITY LOCATION TRANSITION, PRIVACY CHECK & HIGH-DOPAMINE CHAOS]`,
+            `1. 먼저 아래 [latest_unsummarized_turns]의 현재 물리적 공간과 제3자 목격 가능성을 스스로 판별하라. (직전 요약이 PUBLIC이었더라도 방금 대화에서 집·개인 방·밀실로 이동했을 수 있고, 반대로 사적인 공간에서 공개 장소로 나왔을 수도 있다.)`,
+            `2. 공개된 공간(PUBLIC / SEMI_PUBLIC)이라면 [latest_unsummarized_turns]의 사소한 디테일을 악의적/자극적으로 부풀린 억까·찌라시·광기 주접·목격담과 적나라한 댓글 키배를 터뜨려라.`,
+            `3. 만약 사적인 공간(PRIVATE: 집 안, 방 안, 단둘의 비밀 대화/고백/밀회/다툼 등)으로 이동했다면, 일반 제3자는 실제 사실을 절대 알 수 없으므로 직접 언급을 엄격히 금지하되, **진실을 전혀 모르기 때문에 겉분위기만 보고 완전히 헛다리 짚는 자극적 날조 찌라시·억측 루머·세계관 병맛 사고·막장 썰**로 게시판을 불태워라! ("${names.charName}" 고정닉 등판이 ENABLED인 경우에만 정체를 숨긴 채 억까 글에 급발진 반박 허용)`,
         ].join('\n');
     }
 
     if (refreshMode === 'mode_b') {
         return [
-            `[MANUAL REFRESH MODE B — CONSECUTIVE REFRESH / ANTI-REPETITION & WORLD EXPANSION]`,
-            `1. 직전 배치에서 이미 최신 사건을 충분히 다뤘으므로, 같은 사건을 반복하지 마라. ([recent_titles_to_avoid]에 전달된 최근 20개 제목과 겹치는 소재 도배 엄격 금지)`,
-            `2. 이번 10개 글은 **70% 이상(최소 7~8개 이상)**을 ① 세계관 내 다양한 직군·세력·일반 주민들의 생생한 일상·논쟁·질문·유머(DC/Reddit/X 3색 말투), ② 과거 사건([Throwback Memories])의 후일담/끌올, ③ 직전 페이지 글([recent_titles_to_avoid]) 중 1~2개를 자연스럽게 이어받는 유쾌한 '후기/반박' 연속극으로 채워라.`,
+            `[MANUAL REFRESH MODE B — CONSECUTIVE REFRESH / ZERO BLAND FILLER & 70%+ CHAOS EXPANSION]`,
+            `1. 직전 배치에서 이미 최신 사건을 다뤘으므로 같은 소재 도배를 금지한다 ([recent_titles_to_avoid] 최근 20개 제목 반복 엄금). 시시하고 평범한 일상글도 절대 금지한다!`,
+            `2. 이번 10개 글의 **70% 이상(최소 7~8개 이상)**을 ① 세계관 설정을 비튼 기상천외한 병맛 대형 사고·막장 치정/비리 폭로·자폭(TIFU) 썰, ② 무지성 광기 팬 vs 악성 안티의 피 튀기는 저격·키배, ③ 직전 페이지 글([recent_titles_to_avoid]) 중 1~2개를 대놓고 비꼬며 싸움 거는 저격글 및 과거 사건([Throwback Memories])의 자극적인 재점화(끌올) 루머로 채워라!`,
         ].join('\n');
     }
 
     return isPrivateScene
-        ? `[FOG OF WAR — PRIVATE SCENE ("PRIVATE"): Third-party community posters CANNOT know or mention any private conversation, confession, fight, or secret inside [PRIVATE_SCENE_DO_NOT_LEAK]. Recent raw dialogue turns are intentionally omitted. Write ONLY: (1) parallel-experience posts by other residents/peers in the same world/occupation/social group resonating with the theme & Ducky active emotion categories, (2) indirect external aftermath observations (e.g., next-day mood/appearance in public), and (3) everyday world slice-of-life threads.]`
-        : `[SCENE VISIBILITY — "${sceneVisibility}": Third-party residents could witness or overhear fragments of this scene. Use vivid details from [Recent Raw Dialogue Turns] (e.g., an untouched item, a loud phrase, awkward atmosphere) for eyewitness gossip, exaggerated telephone-game rumors, and comment fact-checks.]`;
+        ? `[FOG OF WAR — PRIVATE SCENE ("PRIVATE") + WILD FALSE-RUMOR TWIST: Third-party posters have ZERO knowledge of actual secrets inside [PRIVATE_SCENE_DO_NOT_LEAK] (recent raw dialogue is omitted; NEVER leak private facts). Instead, because netizens know NOTHING of the truth, make them wildly misinterpret outward vibes and spin sensationalized FAKE rumors, absurd misunderstandings (e.g., mistaking secret romance for a bloody feud), rabid fan/hater delusions, and bizarre in-world makjang accidents!]`
+        : `[SCENE VISIBILITY — "${sceneVisibility}" (UNFILTERED CHAOS MODE): Third-party netizens witnessed or overheard fragments of [Recent Raw Dialogue Turns]. Blow trivial details wildly out of proportion into malicious tabloids, rabid stan screaming, absurd conspiracy theories, and ruthless comment-section keyboard battles!]`;
 }
 
 /**
@@ -604,12 +764,14 @@ export function parseBoardBatchJsonWithRecovery(rawText) {
         // 2차 개별 게시글 복구로 폴백
     }
 
-    const cleaned = rawText
-        .replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, '')
-        .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
-        .replace(/```(?:json)?/gi, '')
-        .replace(/[\u201C\u201D]/g, '"')
-        .trim();
+    const cleaned = repairUnescapedQuotesAndNewlinesInJson(
+        rawText
+            .replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, '')
+            .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
+            .replace(/```(?:json)?/gi, '')
+            .replace(/[\u201C\u201D]/g, '"')
+            .trim(),
+    );
 
     const extractTopStr = (key) => {
         const m = cleaned.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*?)"`));
@@ -703,12 +865,14 @@ export function parseBoardCommentsJsonWithRecovery(rawText) {
         // 2차 개별 댓글 복구로 폴백
     }
 
-    const cleaned = rawText
-        .replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, '')
-        .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
-        .replace(/```(?:json)?/gi, '')
-        .replace(/[\u201C\u201D]/g, '"')
-        .trim();
+    const cleaned = repairUnescapedQuotesAndNewlinesInJson(
+        rawText
+            .replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, '')
+            .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
+            .replace(/```(?:json)?/gi, '')
+            .replace(/[\u201C\u201D]/g, '"')
+            .trim(),
+    );
 
     const recovered = [];
     let depth = 0;
@@ -745,6 +909,8 @@ export function parseBoardCommentsJsonWithRecovery(rawText) {
                         recovered.push({
                             author: String(obj.author || '').trim(),
                             isChar: Boolean(obj.isChar),
+                            isNpcCameo: Boolean(obj.isNpcCameo),
+                            npcId: String(obj.npcId || '').trim(),
                             isOp: Boolean(obj.isOp),
                             text: String(obj.text || obj.content || '').trim(),
                         });
@@ -793,10 +959,27 @@ function makeFallbackAnonNick() {
 /**
  * 게시글 객체 정규화 (스태거드 타임스탬프 오프셋 + 글쓴이 대댓글 isOp 감지 + 카테고리 매핑)
  */
-function normalizePostObject(raw, charFixedNick, batchSeq, idxInBatch, validCategories) {
+function normalizePostObject(
+    raw,
+    charFixedNick,
+    batchSeq,
+    idxInBatch,
+    validCategories,
+    sourceMaxMsgId = -1,
+    npcMapById = new Map(),
+) {
     const isChar = Boolean(raw?.isChar);
-    const author =
-        isChar && charFixedNick ? charFixedNick : String(raw?.author || '').trim() || makeFallbackAnonNick();
+    const isNpcCameo = !isChar && Boolean(raw?.isNpcCameo);
+    const npcId = isNpcCameo ? String(raw?.npcId || '').trim() : '';
+    const matchedNpc = npcId ? npcMapById.get(npcId) : null;
+
+    let author = isChar && charFixedNick ? charFixedNick : String(raw?.author || '').trim() || makeFallbackAnonNick();
+    if (isNpcCameo && matchedNpc?.boardNick) {
+        author = matchedNpc.boardNick;
+    }
+    if (!isChar && charFixedNick && author === charFixedNick) {
+        author = `${author}_동료`;
+    }
 
     const offsetMinutes = STAGGER_MINUTES_OFFSETS[idxInBatch % STAGGER_MINUTES_OFFSETS.length] || 0;
     const postCreatedAt = Date.now() - offsetMinutes * 60 * 1000;
@@ -806,17 +989,29 @@ function normalizePostObject(raw, charFixedNick, batchSeq, idxInBatch, validCate
         .filter((c) => c && String(c.text || c.content || '').trim())
         .map((c, cIdx) => {
             const cIsChar = Boolean(c.isChar);
+            const cIsNpcCameo = !cIsChar && Boolean(c.isNpcCameo);
+            const cNpcId = cIsNpcCameo ? String(c.npcId || '').trim() : '';
+            const cMatchedNpc = cNpcId ? npcMapById.get(cNpcId) : null;
             const cIsOp = Boolean(c.isOp) && !cIsChar;
-            const cAuthor =
+
+            let cAuthor =
                 cIsChar && charFixedNick
                     ? charFixedNick
                     : cIsOp
                       ? author
                       : String(c.author || '').trim() || makeFallbackAnonNick();
+            if (cIsNpcCameo && cMatchedNpc?.boardNick) {
+                cAuthor = cMatchedNpc.boardNick;
+            }
+            if (!cIsChar && charFixedNick && cAuthor === charFixedNick) {
+                cAuthor = `${cAuthor}_동료`;
+            }
             return {
                 id: generateId('cmt'),
                 author: cAuthor,
                 isChar: cIsChar,
+                isNpcCameo: cIsNpcCameo,
+                npcId: cNpcId,
                 isUser: false,
                 isOp: cIsOp || cAuthor === author,
                 text: String(c.text || c.content || '').trim(),
@@ -840,6 +1035,8 @@ function normalizePostObject(raw, charFixedNick, batchSeq, idxInBatch, validCate
         title: String(raw?.title || '(제목 없음)').trim(),
         author,
         isChar,
+        isNpcCameo,
+        npcId,
         isUser: false,
         content: String(raw?.content || '').trim(),
         views,
@@ -848,6 +1045,7 @@ function normalizePostObject(raw, charFixedNick, batchSeq, idxInBatch, validCate
         rumorQueued: false,
         batchIndex: batchSeq,
         staggerIndex: idxInBatch,
+        sourceMaxMsgId,
         createdAt: postCreatedAt,
         comments,
     };
@@ -898,7 +1096,9 @@ export function formatStaggeredPostTime(post, currentBatchSeq = 0) {
  *   manualModeOverride?: 'mode_a' | 'mode_b',
  *   sceneVisibilityOverride?: string,
  *   forceThrowback?: boolean,
- *   forceCharAppear?: boolean
+ *   forceCharAppear?: boolean,
+ *   forceNpcCameo?: boolean,
+ *   cameoNpcId?: string,
  * }} [options]
  */
 export async function refreshDuckBoardPosts(options = {}) {
@@ -939,7 +1139,10 @@ export async function refreshDuckBoardPosts(options = {}) {
             sceneVisibility,
             isPrivateScene,
             publicTurnCount,
-            stateSheet,
+            permanentChangesLines,
+            publicPlotLines,
+            activeNpcs,
+            npcRosterLines,
             recentSummaries,
             recentSummaryText,
             throwbackSummaries,
@@ -951,12 +1154,23 @@ export async function refreshDuckBoardPosts(options = {}) {
             recentTitlesToAvoid,
             avoidTitleLimit,
             charAppearRate,
+            npcCameoRate,
         } = ctxData;
 
         const charShouldAppear =
             options.forceCharAppear !== undefined
                 ? Boolean(options.forceCharAppear)
                 : Math.random() * 100 < charAppearRate;
+
+        const npcShouldCameo =
+            activeNpcs.length > 0 &&
+            (options.forceNpcCameo !== undefined
+                ? Boolean(options.forceNpcCameo)
+                : Math.random() * 100 < npcCameoRate);
+        const cameoNpc = npcShouldCameo
+            ? activeNpcs.find((n) => n.id === options.cameoNpcId) ||
+              activeNpcs[Math.floor(Math.random() * activeNpcs.length)]
+            : null;
 
         const systemPrompt = DUCKBOARD_BATCH_SYSTEM_PROMPT.replace(/\{\{user\}\}/g, names.userName).replace(
             /\{\{char\}\}/g,
@@ -965,8 +1179,23 @@ export async function refreshDuckBoardPosts(options = {}) {
 
         const topCharEmotion = activeDuckyTop3[0];
         const charAppearDirective = charShouldAppear
-            ? `ENABLED (${charAppearRate}% roll hit) — Have "${names.charName}" appear directly under charFixedNick (isChar: true) in 1 anonymous-style post (e.g., "내 친구 얘기인데...", "그냥 궁금해서 물어보는데...") OR 1-2 sly comments defending themselves / feigning ignorance. Reflect their top Ducky emotion (${topCharEmotion ? `${topCharEmotion.emoji} ${topCharEmotion.category}: ${topCharEmotion.summary}` : 'inner conflict'}) and personaAnchor speech habit while hiding their real identity.`
-            : `DISABLED — All posts and comments in this batch must be written by 3rd-party community members (isChar: false).`;
+            ? `ENABLED (${charAppearRate}% roll hit) — Have "${names.charName}" appear under charFixedNick ("isChar": true) in 1 post OR 1-2 comments: either losing their temper and snapping back sharply at a malicious hater/rumor thread about themselves (almost blowing their cover!) OR reacting in sheer horror/disgust at an unhinged delusional fan post. Reflect their top Ducky emotion (${topCharEmotion ? `${topCharEmotion.emoji} ${topCharEmotion.category}: ${topCharEmotion.summary}` : 'inner conflict'}) and personaAnchor speech habit while hiding their real name.`
+            : `DISABLED — All posts and comments in this batch must have isChar: false.`;
+
+        const npcCameoDirective = cameoNpc
+            ? `ENABLED (${npcCameoRate}% roll hit) — Have world NPC "${cameoNpc.name_ko || cameoNpc.name_en}" (npcId: "${cameoNpc.id}", role: "${cameoNpc.role || 'resident'}", traits: "${cameoNpc.traits || ''}", boardNick: ${cameoNpc.boardNick ? `"${cameoNpc.boardNick}" (MUST reuse this exact handle)` : 'create a fitting Korean fixed handle matching their occupation/personality, distinct from charFixedNick'}) make a chaotic cameo ("isNpcCameo": true, "npcId": "${cameoNpc.id}", "isChar": false) in 1 post OR 1-2 comments — e.g., furiously refuting a rumor about their department/themselves or grumbling bitterly from their insider position without overtly spoiling their real name.`
+            : `DISABLED — Set "isNpcCameo": false and "npcId": "" on all posts and comments (still drag real NPCs from [Active World NPC Roster] into 3rd-person gossip/tabloids!).`;
+
+        const duckLoreSection = [
+            `[Permanent World & Relationship Changes (Strict Continuity)]`,
+            permanentChangesLines.length > 0 ? permanentChangesLines.join('\n') : '(None recorded yet)',
+            '',
+            `[Public World Plots & Rumor Seeds (Pre-incident buildup — Private secrets strictly excluded)]`,
+            publicPlotLines.length > 0 ? publicPlotLines.join('\n') : '(No active public plots)',
+            '',
+            `[Active World NPC Roster (id | name | role | 1-line traits | boardNick — Reference naturally in gossip)]`,
+            npcRosterLines.length > 0 ? npcRosterLines.join('\n') : '(No named NPCs registered yet)',
+        ];
 
         const throwbackBlock =
             throwbackSummaries.length > 0
@@ -1007,8 +1236,8 @@ export async function refreshDuckBoardPosts(options = {}) {
 
         const closingInstruction =
             refreshMode === 'mode_b'
-                ? `Generate 10 Korean community posts (filling at least 70% with diverse world slice-of-life/debates/humor across DCInside/Reddit/X tones, throwback aftermath, and 1-2 playful sequel/rebuttal posts to recent_titles_to_avoid) with 2-3 tiki-taka comments each (including isOp: true when OP replies) as a single raw JSON object.`
-                : `Generate 10 Korean community posts (blending ~4 DCInside, ~3 Reddit, ~3 X/Twitter styles) with 2-3 tiki-taka comments each (including isOp: true when OP replies) as a single raw JSON object.`;
+                ? `Generate 10 UNFILTERED, high-dopamine Korean community posts (70%+ bizarre world accidents/TIFU disasters, makjang exposés, rabid stan vs hater wars, sniper callouts to recent_titles_to_avoid, and spicy throwback rumors — ZERO bland slice-of-life!) with 2-4 chaotic keyboard-battle comments each (including triggered OP clapbacks with isOp: true). Escape all inner quotes safely and output ONLY a single raw JSON object.`
+                : `Generate 10 UNFILTERED, high-dopamine Korean community posts (2-3 malicious hater/tabloid rumor threads, 2 rabid stan/delusional shipping threads, 3-4 bizarre world accidents/makjang/TIFU threads, and 1-2 sniper/aggro/cameo threads — ZERO polite moralizing or bland daily life!) with 2-4 chaotic keyboard-battle comments each (including triggered OP clapbacks with isOp: true). Escape all inner quotes safely and output ONLY a single raw JSON object.`;
 
         // Stage 1: 전체 컨텍스트 (모드별 최상단 지시문 최우선 배치)
         const stage1Prompt = [
@@ -1021,6 +1250,7 @@ export async function refreshDuckBoardPosts(options = {}) {
             `[Existing Categories] ${categoriesCached ? JSON.stringify(categories) : '(Generate 5-6 world-specific Korean categories)'}`,
             `[Character Fixed Nickname (charFixedNick)] ${board?.charFixedNick || '(Create a fitting Korean fixed handle for the character)'}`,
             `[Character Direct Appearance] ${charAppearDirective}`,
+            `[NPC Cameo Appearance] ${npcCameoDirective}`,
             ...(recentTitlesToAvoid.length > 0 ? [avoidHeader, JSON.stringify(recentTitlesToAvoid)] : []),
             ...(worldInfoText
                 ? [
@@ -1030,8 +1260,7 @@ export async function refreshDuckBoardPosts(options = {}) {
                   ]
                 : []),
             '',
-            `[Current State Sheet]`,
-            JSON.stringify(stateSheet),
+            ...duckLoreSection,
             '',
             `[Recent Story Summaries (${recentSummaries.length} items)]`,
             recentSummaryText,
@@ -1045,7 +1274,7 @@ export async function refreshDuckBoardPosts(options = {}) {
             closingInstruction,
         ].join('\n');
 
-        // Stage 2 폴백: 원문 대화 제외 + 요약/Ducky/상태 시트/로어북 사용
+        // Stage 2 폴백: 원문 대화 제외 + 요약/Ducky/DuckLore/로어북 사용
         const stage2Prompt = [
             modeTopDirective,
             '',
@@ -1056,11 +1285,11 @@ export async function refreshDuckBoardPosts(options = {}) {
             `[Existing Categories] ${JSON.stringify(categories)}`,
             `[Character Fixed Nickname (charFixedNick)] ${board?.charFixedNick || ''}`,
             `[Character Direct Appearance] ${charAppearDirective}`,
+            `[NPC Cameo Appearance] ${npcCameoDirective}`,
             ...(recentTitlesToAvoid.length > 0 ? [avoidHeader, JSON.stringify(recentTitlesToAvoid)] : []),
             ...(worldInfoText ? ['', `[World Setting Reference]`, worldInfoText] : []),
             '',
-            `[Current State Sheet]`,
-            JSON.stringify(stateSheet),
+            ...duckLoreSection,
             '',
             `[Recent Story Summaries]`,
             recentSummaryText,
@@ -1073,7 +1302,7 @@ export async function refreshDuckBoardPosts(options = {}) {
             closingInstruction,
         ].join('\n');
 
-        // Stage 3 최종 안전 폴백: 승인된 순수 영문 요약 + 상태 시트 + 영문 Ducky 요약 전용
+        // Stage 3 최종 안전 폴백: 승인된 순수 영문 요약 + DuckLore + 영문 Ducky 요약 전용
         const stage3Prompt = [
             modeTopDirective,
             '',
@@ -1084,18 +1313,9 @@ export async function refreshDuckBoardPosts(options = {}) {
             `[Categories] ${JSON.stringify(categories)}`,
             `[Character Fixed Nickname] ${board?.charFixedNick || ''}`,
             `[Character Direct Appearance] ${charAppearDirective}`,
+            `[NPC Cameo Appearance] ${npcCameoDirective}`,
             ...(recentTitlesToAvoid.length > 0 ? [avoidHeader, JSON.stringify(recentTitlesToAvoid)] : []),
-            `[Current State Sheet (Pure English)]`,
-            JSON.stringify({
-                location: stateSheet.location,
-                time: stateSheet.time,
-                charOutfit: stateSheet.charOutfit,
-                userOutfit: stateSheet.userOutfit,
-                charInventory: stateSheet.charInventory,
-                userInventory: stateSheet.userInventory,
-                relationship: stateSheet.relationship,
-                goalsPromises: stateSheet.goalsPromises,
-            }),
+            ...duckLoreSection,
             `[Approved English Story Summaries]`,
             recentSummaryText,
             `[Ducky Active Emotions (Pure English)]`,
@@ -1108,9 +1328,9 @@ export async function refreshDuckBoardPosts(options = {}) {
 
         const maxTokens = Math.max(3500, Math.min(10000, Number(settings.summaryMaxTokens) || 5000));
         const stages = [
-            { label: 'Stage 1 (Full Context)', prompt: stage1Prompt, temp: 0.8 },
-            { label: 'Stage 2 (Summary + WorldInfo, No Raw Chat)', prompt: stage2Prompt, temp: 0.76 },
-            { label: 'Stage 3 (Pure-English Approved Summary & State Only)', prompt: stage3Prompt, temp: 0.72 },
+            { label: 'Stage 1 (Full Context)', prompt: stage1Prompt },
+            { label: 'Stage 2 (Summary + WorldInfo, No Raw Chat)', prompt: stage2Prompt },
+            { label: 'Stage 3 (Pure-English Approved Summary & DuckLore Only)', prompt: stage3Prompt },
         ];
 
         let rawOutput = '';
@@ -1120,16 +1340,12 @@ export async function refreshDuckBoardPosts(options = {}) {
         for (let i = 0; i < stages.length; i++) {
             const st = stages[i];
             try {
-                rawOutput = await callSummaryProfile(
+                rawOutput = await callDuckBoardProfile(
                     [
                         { role: 'system', content: systemPrompt },
                         { role: 'user', content: st.prompt },
                     ],
-                    {
-                        maxTokens,
-                        includePreset: false,
-                        temperatureOverride: st.temp,
-                    },
+                    { maxTokens },
                 );
                 parsed = parseBoardBatchJsonWithRecovery(rawOutput);
                 if (parsed && Array.isArray(parsed.posts) && parsed.posts.length > 0) {
@@ -1159,7 +1375,8 @@ export async function refreshDuckBoardPosts(options = {}) {
         liveBoard.lastSceneVisibility = sceneVisibility;
 
         // 자동이든 수동이든 10개 글 배치 생성이 성공 완료될 때마다 현재 채팅창 최신 메시지 인덱스(chat.length - 1) 기록
-        liveBoard.lastGeneratedMsgId = getLatestChatMsgId();
+        const latestMsgIdAtSave = getLatestChatMsgId();
+        liveBoard.lastGeneratedMsgId = latestMsgIdAtSave;
 
         // 최초 생성된 charFixedNick은 채팅방 끝까지 불변 유지
         if (!liveBoard.charFixedNick && parsed.charFixedNick) {
@@ -1193,21 +1410,75 @@ export async function refreshDuckBoardPosts(options = {}) {
         const nextBatchSeq = (Number(liveBoard.batchSeq) || 0) + 1;
         liveBoard.batchSeq = nextBatchSeq;
 
-        const activeCategories = [...liveBoard.categories];
-        const newPosts = parsed.posts
-            .slice(0, POSTS_PER_PAGE)
-            .map((p, idx) => {
-                const norm = normalizePostObject(p, effectiveCharNick, nextBatchSeq, idx, activeCategories);
-                if (norm.category && !activeCategories.includes(norm.category) && activeCategories.length < 8) {
-                    activeCategories.push(norm.category);
+        const npcMapById = new Map(activeNpcs.map((n) => [n.id, n]));
+        const rawBatchSlice = parsed.posts.slice(0, POSTS_PER_PAGE);
+
+        // NPC 카메오 등판 닉네임 영구 캐싱 (최초 등판 시 npc.boardNick 저장, 이후 동일 닉네임 유지)
+        for (const p of rawBatchSlice) {
+            if (p && !p.isChar && p.isNpcCameo) {
+                const resolvedNpcId =
+                    p.npcId && npcMapById.has(String(p.npcId).trim())
+                        ? String(p.npcId).trim()
+                        : cameoNpc?.id || '';
+                if (resolvedNpcId && npcMapById.has(resolvedNpcId)) {
+                    p.npcId = resolvedNpcId;
+                    const cached = await cacheNpcBoardNick(resolvedNpcId, p.author, effectiveCharNick);
+                    if (cached) {
+                        npcMapById.get(resolvedNpcId).boardNick = cached;
+                        p.author = cached;
+                    }
+                } else {
+                    p.isNpcCameo = false;
+                    p.npcId = '';
                 }
-                return norm;
-            });
-        liveBoard.categories = activeCategories;
+            }
+            if (Array.isArray(p?.comments)) {
+                for (const c of p.comments) {
+                    if (c && !c.isChar && c.isNpcCameo) {
+                        const resolvedCmtNpcId =
+                            c.npcId && npcMapById.has(String(c.npcId).trim())
+                                ? String(c.npcId).trim()
+                                : cameoNpc?.id || '';
+                        if (resolvedCmtNpcId && npcMapById.has(resolvedCmtNpcId)) {
+                            c.npcId = resolvedCmtNpcId;
+                            const cached = await cacheNpcBoardNick(resolvedCmtNpcId, c.author, effectiveCharNick);
+                            if (cached) {
+                                npcMapById.get(resolvedCmtNpcId).boardNick = cached;
+                                c.author = cached;
+                            }
+                        } else {
+                            c.isNpcCameo = false;
+                            c.npcId = '';
+                        }
+                    }
+                }
+            }
+        }
+
+        const finalBoard = getDuckBoardStore();
+        if (!finalBoard) return null;
+        const activeCategories = [...finalBoard.categories];
+
+        const newPosts = rawBatchSlice.map((p, idx) => {
+            const norm = normalizePostObject(
+                p,
+                effectiveCharNick,
+                nextBatchSeq,
+                idx,
+                activeCategories,
+                latestMsgIdAtSave,
+                npcMapById,
+            );
+            if (norm.category && !activeCategories.includes(norm.category) && activeCategories.length < 8) {
+                activeCategories.push(norm.category);
+            }
+            return norm;
+        });
+        finalBoard.categories = activeCategories;
 
         // 맨 앞(1페이지)에 추가 → 기존 글들은 자연스럽게 2페이지, 3페이지...로 밀려남
-        liveBoard.posts = [...newPosts, ...liveBoard.posts];
-        liveBoard.updatedAt = Date.now();
+        finalBoard.posts = [...newPosts, ...finalBoard.posts];
+        finalBoard.updatedAt = Date.now();
 
         await saveChatStore(chatKey);
         if (typeof onBoardUpdatedUIHook === 'function') {
@@ -1219,13 +1490,13 @@ export async function refreshDuckBoardPosts(options = {}) {
         }
         return {
             refreshMode,
-            lastGeneratedMsgId: liveBoard.lastGeneratedMsgId,
-            galleryName: liveBoard.galleryName,
-            charFixedNick: liveBoard.charFixedNick,
-            categories: liveBoard.categories,
+            lastGeneratedMsgId: finalBoard.lastGeneratedMsgId,
+            galleryName: finalBoard.galleryName,
+            charFixedNick: finalBoard.charFixedNick,
+            categories: finalBoard.categories,
             sceneVisibility,
             addedCount: newPosts.length,
-            totalPosts: liveBoard.posts.length,
+            totalPosts: finalBoard.posts.length,
         };
     } finally {
         if (activeBoardRefreshChatKey === chatKey) {
@@ -1305,7 +1576,7 @@ export async function togglePostLike(postId) {
 /**
  * [댓글 더보기 / 새로고침] 선택된 게시글에 추가 반응 댓글 4~5개 즉시 생성
  */
-export async function generateMoreCommentsForPost(postId) {
+export async function generateMoreCommentsForPost(postId, options = {}) {
     const settings = getSettings();
     if (!settings.duckBoardEnabled) throw new Error('DuckBoard 기능이 비활성화되어 있습니다.');
 
@@ -1320,11 +1591,24 @@ export async function generateMoreCommentsForPost(postId) {
         sceneVisibility,
         isPrivateScene,
         recentSummaries,
-        stateSheet,
+        permanentChangesLines,
+        publicPlotLines,
+        activeNpcs,
+        npcRosterLines,
         duckyInsights,
         personaAnchorLines,
+        npcCameoRate,
     } = ctxData;
     const charShouldAppear = Math.random() * 100 < (settings.duckBoardCharAppearRate ?? 15);
+    const npcShouldCameo =
+        activeNpcs.length > 0 &&
+        (options.forceNpcCameo !== undefined
+            ? Boolean(options.forceNpcCameo)
+            : Math.random() * 100 < npcCameoRate);
+    const cameoNpc = npcShouldCameo
+        ? activeNpcs.find((n) => n.id === options.cameoNpcId) ||
+          activeNpcs[Math.floor(Math.random() * activeNpcs.length)]
+        : null;
     const worldInfoText = settings.useWorldInfo ? await getActiveWorldInfoText(undefined, 900) : '';
 
     const existingCommentsText = (post.comments || []).map((c) => `- ${c.author}: ${c.text}`).join('\n');
@@ -1339,8 +1623,18 @@ export async function generateMoreCommentsForPost(postId) {
 
     const charDirective =
         charShouldAppear && board.charFixedNick
-            ? `ENABLED — Include 1 comment written directly by "${board.charFixedNick}" (isChar: true) reflecting "${names.charName}"'s Ducky emotion and personaAnchor speech habit while hiding their real identity.`
-            : `DISABLED — All comments must be written by 3rd-party community members (isChar: false).`;
+            ? `ENABLED — Include 1 sharp/triggered or disgusted comment written directly by "${board.charFixedNick}" (isChar: true) reflecting "${names.charName}"'s Ducky emotion and personaAnchor speech habit while hiding their real identity.`
+            : `DISABLED — All comments must have isChar: false.`;
+
+    const npcDirective = cameoNpc
+        ? `ENABLED — Include 1 cameo comment by world NPC "${cameoNpc.name_ko || cameoNpc.name_en}" ("isNpcCameo": true, "npcId": "${cameoNpc.id}", "isChar": false, author: ${cameoNpc.boardNick ? `"${cameoNpc.boardNick}"` : 'create a fitting Korean fixed handle distinct from charFixedNick'}) snapping back at rumors or grumbling from their insider role (${cameoNpc.role}) without spoiling their real name.`
+        : `DISABLED — Set "isNpcCameo": false and "npcId": "" on all comments.`;
+
+    const loreCompactLines = [
+        ...(permanentChangesLines.length > 0 ? [`[Permanent World Changes]`, ...permanentChangesLines] : []),
+        ...(publicPlotLines.length > 0 ? [`[Public World Plots]`, ...publicPlotLines] : []),
+        ...(npcRosterLines.length > 0 ? [`[Active World NPC Roster]`, ...npcRosterLines] : []),
+    ];
 
     const systemPrompt = DUCKBOARD_MORE_COMMENTS_SYSTEM_PROMPT.replace(/\{\{user\}\}/g, names.userName).replace(
         /\{\{char\}\}/g,
@@ -1352,7 +1646,9 @@ export async function generateMoreCommentsForPost(postId) {
         `[Scene Visibility] ${sceneVisibility}`,
         `[Participants] User: "${names.userName}", Character: "${names.charName}" (Fixed Nick: "${board.charFixedNick || ''}")`,
         `[Character Direct Appearance] ${charDirective}`,
+        `[NPC Cameo Appearance] ${npcDirective}`,
         ...(worldInfoText ? ['', `[World Info / Lorebook Reference]`, worldInfoText] : []),
+        ...(loreCompactLines.length > 0 ? ['', ...loreCompactLines] : []),
         '',
         `[Background Story Context]`,
         recentStorySummaryText,
@@ -1365,42 +1661,45 @@ export async function generateMoreCommentsForPost(postId) {
         `[Existing Comments]`,
         existingCommentsText || '(None)',
         '',
-        `Generate 4 to 5 new Korean comments continuing the thread (mixing empathy, skeptical fact-checks/rebuttals, witty drips, and an optional OP reply with "isOp": true and author "${post.author}"). Output ONLY the raw JSON object.`,
+        `Generate 4 to 5 UNFILTERED, chaotic Korean comments continuing the keyboard battle (clashing savage fact-bombers, hater vs rabid shielder fights, popcorn/slang drips, and a triggered OP clapback with "isOp": true and author "${post.author}"). Use single quotes inside text instead of unescaped double quotes. Output ONLY the raw JSON object.`,
     ].join('\n');
 
     const stage2Prompt = [
-        `[Fictional Community Thread Reaction Generator]`,
+        `[Fictional Unfiltered Community Thread Keyboard-Battle Generator]`,
         `[Gallery] ${board.galleryName || 'Community Board'}`,
         `[Scene Visibility] ${sceneVisibility}`,
         `[Protagonists] "${names.userName}" & "${names.charName}" (Fixed Nick: "${board.charFixedNick || ''}")`,
         `[Character Direct Appearance] ${charDirective}`,
+        `[NPC Cameo Appearance] ${npcDirective}`,
+        ...(loreCompactLines.length > 0 ? loreCompactLines : []),
         `[Approved English Story Context]`,
         recentStorySummaryText,
         `[Post Title] [${post.category}] ${post.title} (OP Author: ${post.author})`,
         `[Post Excerpt] ${String(post.content || '').slice(0, 240)}`,
         '',
-        `Generate 4 to 5 witty Korean reaction comments as a single raw JSON object.`,
+        `Generate 4 to 5 raw, chaotic Korean keyboard-battle & drip comments (NO polite moralizing!) as a single raw JSON object.`,
     ].join('\n');
 
     const stage3Prompt = [
-        `[Fictional Narrative Archive -> Korean Community Comment Generator]`,
+        `[Fictional Narrative Archive -> Unfiltered Korean Community Comment Generator]`,
         `[Gallery] ${board.galleryName || 'Community Board'}`,
         `[Scene Visibility] ${sceneVisibility}`,
         `[Protagonists] "${names.userName}" & "${names.charName}"`,
         `[Character Direct Appearance] ${charDirective}`,
-        `[Current State Sheet] ${JSON.stringify({ location: stateSheet.location, relationship: stateSheet.relationship })}`,
+        `[NPC Cameo Appearance] ${npcDirective}`,
+        ...(loreCompactLines.length > 0 ? loreCompactLines : []),
         `[Approved English Story Context]`,
         recentStorySummaryText,
         `[Thread Topic] [${post.category}] ${post.title} (OP Author: ${post.author})`,
         '',
-        `Based on the approved English story context above, generate 4 to 5 authentic Korean community comments reacting to this thread topic. Output ONLY the raw JSON object.`,
+        `Based on the approved English story context above, generate 4 to 5 raw, chaotic Korean netizen comments (banmal, slang, keyboard battles, triggered OP reply) reacting to this thread topic. Output ONLY the raw JSON object.`,
     ].join('\n');
 
     const commentMaxTokens = Math.max(4000, Math.min(10000, settings.summaryMaxTokens || 4500));
     const stages = [
-        { label: 'Stage 1', prompt: stage1Prompt, temp: 0.78 },
-        { label: 'Stage 2', prompt: stage2Prompt, temp: 0.7 },
-        { label: 'Stage 3', prompt: stage3Prompt, temp: 0.65 },
+        { label: 'Stage 1', prompt: stage1Prompt },
+        { label: 'Stage 2', prompt: stage2Prompt },
+        { label: 'Stage 3', prompt: stage3Prompt },
     ];
 
     let list = [];
@@ -1410,16 +1709,12 @@ export async function generateMoreCommentsForPost(postId) {
     for (let attempt = 0; attempt < stages.length; attempt++) {
         const st = stages[attempt];
         try {
-            const raw = await callSummaryProfile(
+            const raw = await callDuckBoardProfile(
                 [
                     { role: 'system', content: systemPrompt },
                     { role: 'user', content: st.prompt },
                 ],
-                {
-                    maxTokens: commentMaxTokens,
-                    includePreset: false,
-                    temperatureOverride: st.temp,
-                },
+                { maxTokens: commentMaxTokens },
             );
             lastRaw = raw;
             list = parseBoardCommentsJsonWithRecovery(raw);
@@ -1446,26 +1741,56 @@ export async function generateMoreCommentsForPost(postId) {
     const livePost = liveBoard?.posts.find((p) => p.id === postId);
     if (!livePost) return [];
 
-    const added = list
-        .filter((c) => c && String(c.text || c.content || '').trim())
-        .map((c) => {
-            const isChar = Boolean(c.isChar) && Boolean(liveBoard.charFixedNick);
-            const isOp = !isChar && (Boolean(c.isOp) || String(c.author || '').trim() === livePost.author);
-            const author = isChar
-                ? liveBoard.charFixedNick
-                : isOp
-                  ? livePost.author
-                  : String(c.author || '').trim() || makeFallbackAnonNick();
-            return {
-                id: generateId('cmt'),
-                author,
-                isChar,
-                isUser: false,
-                isOp: isOp || author === livePost.author,
-                text: String(c.text || c.content || '').trim(),
-                createdAt: Date.now(),
-            };
+    const npcMapById = new Map(activeNpcs.map((n) => [n.id, n]));
+    const added = [];
+
+    for (const c of list) {
+        if (!c || !String(c.text || c.content || '').trim()) continue;
+        const isChar = Boolean(c.isChar) && Boolean(liveBoard.charFixedNick);
+        let isNpcCameo = !isChar && Boolean(c.isNpcCameo);
+        let npcId = '';
+        let cameoNick = '';
+
+        if (isNpcCameo) {
+            const resolvedId =
+                c.npcId && npcMapById.has(String(c.npcId).trim())
+                    ? String(c.npcId).trim()
+                    : cameoNpc?.id || '';
+            if (resolvedId && npcMapById.has(resolvedId)) {
+                npcId = resolvedId;
+                cameoNick = await cacheNpcBoardNick(resolvedId, c.author, liveBoard.charFixedNick || '');
+                if (cameoNick) {
+                    npcMapById.get(resolvedId).boardNick = cameoNick;
+                }
+            } else {
+                isNpcCameo = false;
+            }
+        }
+
+        const isOp = !isChar && !isNpcCameo && (Boolean(c.isOp) || String(c.author || '').trim() === livePost.author);
+        let author = isChar
+            ? liveBoard.charFixedNick
+            : isNpcCameo && cameoNick
+              ? cameoNick
+              : isOp
+                ? livePost.author
+                : String(c.author || '').trim() || makeFallbackAnonNick();
+        if (!isChar && liveBoard.charFixedNick && author === liveBoard.charFixedNick) {
+            author = `${author}_동료`;
+        }
+
+        added.push({
+            id: generateId('cmt'),
+            author,
+            isChar,
+            isNpcCameo,
+            npcId,
+            isUser: false,
+            isOp: isOp || author === livePost.author,
+            text: String(c.text || c.content || '').trim(),
+            createdAt: Date.now(),
         });
+    }
 
     livePost.comments.push(...added);
     await saveChatStore(chatKey);
@@ -1545,13 +1870,18 @@ export async function addUserComment(postId, text, author) {
 }
 
 /**
- * 사용자 글/댓글에 대한 커뮤니티 후속 반응 댓글 1~2개 생성 (비동기 호출용)
+ * 사용자 글/댓글에 대한 커뮤니티 후속 반응 댓글 1~2개 생성 (비동기 호출용 — DuckBoard 전용 프로필 & Temp 0.95 & 무필터 키배 톤 적용)
+ * @param {string} postId
+ * @param {string} triggerText
+ * @param {boolean} [isNewPost=false]
+ * @param {{ forceRun?: boolean }} [options]
  */
-export async function generateCommunityReactionToUser(postId, triggerText, isNewPost = false) {
+export async function generateCommunityReactionToUser(postId, triggerText, isNewPost = false, options = {}) {
     const settings = getSettings();
-    if (!settings.duckBoardEnabled || !settings.summaryProfileId) return [];
+    const { profileId } = resolveDuckBoardProfileId();
+    if (!settings.duckBoardEnabled || !profileId) return [];
 
-    if (!isNewPost && Math.random() > 0.65) {
+    if (!isNewPost && !options.forceRun && Math.random() > 0.65) {
         return [];
     }
 
@@ -1562,26 +1892,30 @@ export async function generateCommunityReactionToUser(postId, triggerText, isNew
 
     const names = getParticipantNames();
     const charShouldAppear = Math.random() * 100 < (settings.duckBoardCharAppearRate ?? 15);
+    const systemPrompt = DUCKBOARD_REPLY_SYSTEM_PROMPT.replace(/\{\{user\}\}/g, names.userName).replace(
+        /\{\{char\}\}/g,
+        names.charName,
+    );
 
     const userPrompt = [
         `[Gallery] ${board.galleryName || 'Community Board'}`,
-        `[Character] "${names.charName}" (Fixed Nick: "${board.charFixedNick || ''}")`,
-        `[Character Direct Appearance] ${charShouldAppear && board.charFixedNick ? `ENABLED — 1 comment by "${board.charFixedNick}" (isChar: true)` : 'DISABLED — all 3rd-party (isChar: false)'}`,
+        `[Participants] User: "${names.userName}", Character: "${names.charName}" (Fixed Nick: "${board.charFixedNick || ''}")`,
+        `[Character Direct Appearance] ${charShouldAppear && board.charFixedNick ? `ENABLED — 1 sharp/sly comment by "${board.charFixedNick}" (isChar: true)` : 'DISABLED — all 3rd-party (isChar: false)'}`,
         `[Original Post] [${post.category}] ${post.title} (OP Author: ${post.author})`,
         post.content,
         isNewPost
-            ? '[Generate 1-2 first comments reacting to this newly posted thread]'
-            : `[New Comment] ${triggerText}\nGenerate 1-2 reply comments reacting to the new comment above.`,
+            ? '[Generate 1-2 unfiltered, chaotic first comments (blunt fact-bombs, accusing of bait/주작, spicy drips, or hype) reacting to this newly posted thread]'
+            : `[New Comment] ${triggerText}\nGenerate 1-2 unfiltered, chaotic reply comments (keyboard battle, savage roast, drip, or triggered OP clapback) reacting to the new comment above.`,
     ].join('\n');
 
     try {
         const replyMaxTokens = Math.max(3000, Math.min(10000, settings.summaryMaxTokens || 4000));
-        const raw = await callSummaryProfile(
+        const raw = await callDuckBoardProfile(
             [
-                { role: 'system', content: DUCKBOARD_REPLY_SYSTEM_PROMPT },
+                { role: 'system', content: systemPrompt },
                 { role: 'user', content: userPrompt },
             ],
-            { maxTokens: replyMaxTokens, includePreset: false, temperatureOverride: 0.78 },
+            { maxTokens: replyMaxTokens },
         );
         const list = parseBoardCommentsJsonWithRecovery(raw);
         if (list.length === 0 || getCurrentChatKey() !== chatKey) return [];
@@ -1639,6 +1973,9 @@ export async function queuePostRumorForChat(postId) {
             postId,
             title: post.title,
             summaryLine,
+            sourceMaxMsgId: Number.isFinite(Number(post.sourceMaxMsgId))
+                ? Number(post.sourceMaxMsgId)
+                : getLatestChatMsgId(),
             addedAt: Date.now(),
         });
     }
@@ -1659,15 +1996,21 @@ export async function consumeDuckBoardRumorPrompt() {
 
     const lines = [];
 
+    const maxValidMsgId = getLatestChatMsgId();
+
     if (Array.isArray(board.pendingRumors) && board.pendingRumors.length > 0) {
         for (const r of board.pendingRumors) {
+            if (Number.isFinite(Number(r?.sourceMaxMsgId)) && Number(r.sourceMaxMsgId) > maxValidMsgId) continue;
             if (r?.summaryLine) lines.push(`- ${r.summaryLine}`);
         }
         board.pendingRumors = [];
         await saveChatStore();
     } else if (settings.duckBoardRumorInjectEnabled && board.posts.length > 0) {
         const candidate = board.posts.find(
-            (p) => !p.rumorQueued && ((Number(p.likes) || 0) >= 10 || /목격|썰|이슈|속보/.test(String(p.category || ''))),
+            (p) =>
+                !p.rumorQueued &&
+                (!Number.isFinite(Number(p.sourceMaxMsgId)) || Number(p.sourceMaxMsgId) <= maxValidMsgId) &&
+                ((Number(p.likes) || 0) >= 10 || /목격|썰|이슈|속보|저격|사고|찌라시/.test(String(p.category || ''))),
         );
         if (candidate) {
             const snippet = String(candidate.content || '').replace(/\s+/g, ' ').slice(0, 100);

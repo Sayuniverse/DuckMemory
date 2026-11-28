@@ -83,8 +83,9 @@
                 <span>🐤</span> 감정기억 (Ducky)
                 <span id="dm_tab_ducky_badge" class="dm-tab-count">0</span>
             </button>
-            <button id="dm_tab_btn_state" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="state">
-                <i class="fa-solid fa-clipboard-list"></i> 현재 상태 시트
+            <button id="dm_tab_btn_lore" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="lore">
+                <span>📖</span> 세계관 수첩
+                <span id="dm_tab_lore_badge" class="dm-tab-count">0</span>
             </button>
             <button id="dm_tab_btn_manual" type="button" class="dm-tab-btn" role="tab" aria-selected="false" data-tab="manual">
                 <i class="fa-solid fa-screwdriver-wrench"></i> 수동 요약
@@ -178,6 +179,9 @@
 
             <!-- ==================== [탭 2] 🐤 감정기억 (Ducky) 화면 ==================== -->
             <section id="dm_view_ducky" class="dm-tab-panel" role="tabpanel">
+                <!-- 관계 격변 시 조건부 노출되는 말투 앵커 업데이트 추천 배너 -->
+                <div id="dm_ducky_anchor_suggest_banner" class="dm-hidden"></div>
+
                 <div class="dm-summary-bar">
                     <div class="dm-summary-metrics">
                         <span class="dm-metric">활성 감정: <strong id="dm_metric_ducky_active">0</strong></span>
@@ -234,56 +238,39 @@
                 </div>
             </section>
 
-            <!-- ==================== [탭 3] 현재 상태 시트 화면 ==================== -->
-            <section id="dm_view_state" class="dm-tab-panel" role="tabpanel">
-                <div class="dm-settings-card">
-                    <div class="dm-sub-block-header">
-                        <h3 class="dm-section-title"><i class="fa-solid fa-clipboard-list"></i> 현재 상태 시트 (State Sheet)</h3>
-                        <span id="dm_state_updated_at" class="dm-muted-small">미기록</span>
+            <!-- ==================== [탭 3] 📖 세계관 수첩 (DuckLore) 화면 ==================== -->
+            <section id="dm_view_lore" class="dm-tab-panel" role="tabpanel">
+                <!-- 관계 격변 시 조건부 노출되는 말투 앵커 업데이트 추천 배너 -->
+                <div id="dm_lore_anchor_suggest_banner" class="dm-hidden"></div>
+
+                <!-- 상단 요약 & 액션 바 -->
+                <div class="dm-summary-bar">
+                    <div id="dm_lore_metrics_summary" class="dm-summary-metrics">
+                        <span class="dm-metric">👤 인물 <strong>0명</strong></span>
+                        <span class="dm-ducky-meta-sep">·</span>
+                        <span class="dm-metric">🧵 진행중 복선 <strong>0건</strong></span>
+                        <span class="dm-ducky-meta-sep">·</span>
+                        <span class="dm-metric">📌 영구변화 <strong>0건</strong></span>
                     </div>
-                    <p class="dm-helper-text">
-                        캐릭터와 사용자의 <strong>현재 의상·소지품</strong>을 구분하여 관리하며, 다음 대화 프롬프트 상단에 즉시 반영됩니다. 소지품은 <code>+</code>/<code>-</code> 표기 없이 현재 보유 중인 항목만 쉼표(<code>,</code>)로 나열되며, <strong>항목에서 제거하고 저장하면 영구 삭제 처리되어 다음 대화나 자동 요약에서 다시 되살아나지 않습니다.</strong>
-                    </p>
-                    <div class="dm-form-grid">
-                        <label class="dm-field">
-                            <span>현재 위치 (Location)</span>
-                            <input id="dm_state_location" type="text" class="text_pole" placeholder="예: Harbor Cafe" />
-                        </label>
-                        <label class="dm-field">
-                            <span>현재 시간 (Time)</span>
-                            <input id="dm_state_time" type="text" class="text_pole" placeholder="예: Rainy Friday evening" />
-                        </label>
-                        <label class="dm-field">
-                            <span>캐릭터 현재 의상 (Character Outfit)</span>
-                            <input id="dm_state_char_outfit" type="text" class="text_pole" placeholder="예: Black tailored suit, unbuttoned white shirt" />
-                        </label>
-                        <label class="dm-field">
-                            <span>사용자 현재 의상 (User Outfit)</span>
-                            <input id="dm_state_user_outfit" type="text" class="text_pole" placeholder="예: Beige trench coat, school uniform" />
-                        </label>
-                        <label class="dm-field">
-                            <span>캐릭터 소지품 (Character Inventory — 삭제 시 완전 제거)</span>
-                            <input id="dm_state_char_inventory" type="text" class="text_pole" placeholder="예: Silver pocket watch, car keys (쉼표 구분)" />
-                        </label>
-                        <label class="dm-field">
-                            <span>사용자 소지품 (User Inventory — 삭제 시 완전 제거)</span>
-                            <input id="dm_state_user_inventory" type="text" class="text_pole" placeholder="예: Smartphone, brass key (쉼표 구분)" />
-                        </label>
-                        <label class="dm-field dm-field-full">
-                            <span>관계 상태 (Relationship)</span>
-                            <input id="dm_state_relationship" type="text" class="text_pole" placeholder="예: Cautious allies with growing tension" />
-                        </label>
-                        <label class="dm-field dm-field-full">
-                            <span>약속 및 목표 (Goals / Promises)</span>
-                            <textarea id="dm_state_goals" class="text_pole" rows="3" placeholder="예: Meet at Old Lighthouse at midnight"></textarea>
-                        </label>
-                    </div>
-                    <div class="dm-row-end">
-                        <button id="dm_save_state_btn" type="button" class="menu_button dm-btn-primary" title="상태 시트 저장 및 다음 대화에 즉시 반영">
-                            💾 상태 시트 저장 (다음 대화 즉시 반영)
+                    <div class="dm-summary-filters">
+                        <button id="dm_lore_batch_translate_btn" type="button" class="menu_button" disabled title="미번역 세계관 수첩 항목을 최대 10개씩 묶어 1-Call 배치 한글 번역합니다 (UI 표시 전용)">
+                            🌐 미번역 일괄 번역 (0건)
                         </button>
+                        <button id="dm_lore_manual_add_toggle_btn" type="button" class="menu_button dm-btn-primary" title="인물 도감, 복선·약속, 영구 설정 변화를 직접 추가합니다">
+                            + 수동 추가
+                        </button>
+                        <input id="dm_lore_search" type="search" class="text_pole dm-search-input" placeholder="인물·복선·영구변화 검색..." />
                     </div>
                 </div>
+
+                <!-- [+ 수동 추가] 인라인 입력 폼 -->
+                <div id="dm_lore_manual_add_box" class="dm-sub-block dm-hidden"></div>
+
+                <!-- 3개 구역 탐색 서브탭 -->
+                <div id="dm_lore_subtabs" class="dm-lore-subtabs"></div>
+
+                <!-- 3개 구역 아코디언 컨테이너 (👤 인물 도감 / 🧵 복선·약속 / 📌 영구 설정 변화) -->
+                <div id="dm_lore_sections_container" class="dm-lore-sections-wrap"></div>
             </section>
 
             <!-- ==================== [탭 3] 수동 요약 / 실패 재시도 / 백업 화면 ==================== -->
@@ -340,7 +327,7 @@
                 <div class="dm-sub-block">
                     <h4><i class="fa-solid fa-box-archive"></i> 챕터 압축 및 JSON 백업</h4>
                     <p class="dm-helper-text">
-                        JSON 백업 파일에는 현재 채팅의 기억·챕터·상태 시트만 포함되며, <strong>Gemini API Key는 절대 포함되지 않습니다.</strong>
+                        JSON 백업 파일에는 현재 채팅의 기억·챕터·감정기억(Ducky)·세계관 수첩(DuckLore)만 포함되며, <strong>Gemini API Key는 절대 포함되지 않습니다.</strong>
                     </p>
                     <div class="dm-inline-row">
                         <button id="dm_compress_chapter_btn" type="button" class="menu_button">🗜️ 챕터 압축</button>
@@ -385,14 +372,14 @@
                         </label>
                     </div>
 
-                    <!-- 1. 기억 수집(요약) 연결 프로필 선택 -->
+                    <!-- 1. DuckMemory용 연결 프로필 선택 (요약 · 감정 · 번역 · 수첩 전용) -->
                     <div class="dm-setting-row">
-                        <label for="dm_set_profile" class="dm-label">기억 수집(요약) 연결 프로필 선택</label>
+                        <label for="dm_set_profile" class="dm-label">DuckMemory용 연결 프로필 (요약 · 감정 · 번역 · 수첩)</label>
                         <div class="dm-input-group">
                             <select id="dm_set_profile" class="text_pole dm-flex-1">
                                 <option value="">-- SillyTavern 연결 프로필을 선택하세요 --</option>
                             </select>
-                            <button id="dm_refresh_profiles_btn" type="button" class="menu_button" title="프로필 목록 새로고침">
+                            <button id="dm_refresh_profiles_btn" type="button" class="menu_button" title="DuckMemory 및 DuckBoard 프로필 목록 동시 새로고침">
                                 <i class="fa-solid fa-arrows-rotate"></i> 새로고침
                             </button>
                             <button id="dm_test_profile_btn" type="button" class="menu_button">
@@ -400,7 +387,7 @@
                             </button>
                         </div>
                         <p class="dm-helper-text">
-                            SillyTavern에 저장된 연결 프로필(<code>connectionManager.profiles</code>)을 사용합니다. 메인 채팅 프로필은 변경되지 않으며 요약용 API Key를 별도 저장하지 않습니다.
+                            SillyTavern에 저장된 연결 프로필(<code>connectionManager.profiles</code>)을 사용합니다. 메인 채팅 및 DuckBoard 프로필과 독립 동작하며 API Key를 별도 저장하지 않습니다.
                         </p>
                         <div id="dm_test_profile_result" class="dm-test-result"></div>
                     </div>
@@ -473,11 +460,11 @@
                 <details id="dm_duckboard_settings" class="dm-collapsible dm-advanced-card" open>
                     <summary class="dm-collapsible-header">
                         <span><i class="fa-solid fa-comments"></i> DuckBoard 커뮤니티 세부 설정</span>
-                        <span class="dm-muted-small">DuckMemory · Ducky 통합 2단계 체이닝</span>
+                        <span class="dm-muted-small">전용 프로필 분리 · Temp 0.95 무필터 도파민 모드</span>
                     </summary>
                     <div class="dm-collapsible-body">
                         <p class="dm-helper-text">
-                            1단계 스토리 요약(<code>Temp 0.1</code>) 직후 판별된 장면 공개 범위(<code>PUBLIC</code> / <code>SEMI_PUBLIC</code> / <code>PRIVATE</code>)와 <strong>Ducky 활성 감정 · 말투 앵커</strong>를 결합하여 백그라운드에서 2단계 커뮤니티 게시글 10개(<code>Temp 0.8</code>)를 생성합니다.
+                            1단계 스토리 요약(<code>Temp 0.1</code>)과 완전히 분리된 <strong>DuckBoard 전용 연결 프로필</strong> 및 <strong><code>Temp 0.95</code> 강제 덮어쓰기</strong>로 DC·X·Reddit 감성의 무필터·고자극 세계관 커뮤니티 글 10개와 키배 댓글을 생성합니다.
                         </p>
                         <div class="dm-setting-row">
                             <label class="dm-inline-checkbox">
@@ -485,6 +472,40 @@
                                 <span><strong>DuckBoard 커뮤니티 기능 활성화</strong> (체크 시 요술봉 메뉴에 DuckBoard 노출)</span>
                             </label>
                         </div>
+
+                        <!-- DuckBoard 전용 연결 프로필 선택 (미선택/삭제 시 DuckMemory 프로필 자동 폴백) -->
+                        <div class="dm-setting-row">
+                            <label for="dm_set_db_profile" class="dm-label">DuckBoard용 연결 프로필 (게시판 전용)</label>
+                            <div class="dm-input-group">
+                                <select id="dm_set_db_profile" class="text_pole dm-flex-1">
+                                    <option value="">DuckMemory 프로필과 동일 (기본값)</option>
+                                </select>
+                                <button id="dm_refresh_db_profiles_btn" type="button" class="menu_button" title="DuckMemory 및 DuckBoard 프로필 목록 동시 새로고침">
+                                    <i class="fa-solid fa-arrows-rotate"></i> 새로고침
+                                </button>
+                                <button id="dm_test_db_profile_btn" type="button" class="menu_button">
+                                    <i class="fa-solid fa-vial"></i> 연결 테스트
+                                </button>
+                            </div>
+                            <p class="dm-helper-text">
+                                게시판 글·댓글 전용 모델을 분리해 사용할 수 있습니다. 비워두거나 선택된 프로필이 삭제된 경우 오류 없이 자동으로 <strong>DuckMemory용 연결 프로필</strong>로 안전 폴백합니다.
+                            </p>
+                            <div id="dm_test_db_profile_result" class="dm-test-result"></div>
+                        </div>
+
+                        <!-- DuckBoard Temperature 0.95 강제 덮어쓰기 체크박스 (기본 ON) -->
+                        <div class="dm-setting-row">
+                            <label class="dm-inline-checkbox">
+                                <input id="dm_set_db_force_temp" type="checkbox" checked />
+                                <span><strong>DuckBoard Temperature 강제 덮어쓰기 (0.95)</strong> — 창의적 드립·고자극 커뮤니티 도파민 극대화</span>
+                            </label>
+                            <p class="dm-helper-text">
+                                체크(기본값): 어떤 프로필을 선택하든 모든 DuckBoard 호출(10개 배치 생성 · 댓글 더보기 · 유저 글/댓글 반응)에 <code>temperature: 0.95</code>를 강제 적용합니다. 체크 해제 시 선택한 DuckBoard 프로필 프리셋의 Temperature를 그대로 사용합니다. (<code>DuckMemory</code> 요약 <code>Temp 0.1</code>에는 영향 없음)
+                            </p>
+                        </div>
+
+                        <hr class="dm-divider" />
+
                         <div class="dm-setting-row">
                             <label class="dm-inline-checkbox">
                                 <input id="dm_set_db_auto_gen" type="checkbox" checked />
@@ -501,6 +522,11 @@
                                 <span>캐릭터 고정닉 등판 확률 (%, 기본 15%)</span>
                                 <input id="dm_set_db_char_rate" type="number" class="text_pole" min="0" max="100" value="15" />
                                 <small class="dm-helper-text">당첨 시 Ducky 활성 감정과 personaAnchor 말투가 반영된 익명 넋두리/시치미 댓글로 등장합니다.</small>
+                            </label>
+                            <label class="dm-field">
+                                <span>NPC 카메오 등판 확률 (%, 기본 20%)</span>
+                                <input id="dm_set_db_npc_rate" type="number" class="text_pole" min="0" max="100" value="20" />
+                                <small class="dm-helper-text">당첨 및 인물 도감에 활성 NPC 존재 시, 도감 속 NPC가 고정 닉네임(<code>boardNick</code> 영구 캐싱)으로 글/댓글에 자연스럽게 카메오 등판합니다.</small>
                             </label>
                         </div>
                         <div class="dm-setting-row">
@@ -538,7 +564,7 @@
                             <label class="dm-field">
                                 <span>주입 토큰 상한선 (Token Budget Cap, 최대 10,000)</span>
                                 <input id="dm_set_token_cap" type="number" class="text_pole" min="100" max="10000" step="100" value="10000" />
-                                <small class="dm-helper-text">상단 상태 시트+Pin 및 하단 최신/검색 기억 전체의 최대 토큰 상한선입니다.</small>
+                                <small class="dm-helper-text">상단 세계관 수첩·앵커·핵심감정·Pin 및 하단 조건부 NPC·검색 기억 전체의 최대 토큰 상한선입니다.</small>
                             </label>
 
                             <label class="dm-field">
@@ -587,7 +613,7 @@
                         <h4><i class="fa-solid fa-layer-group"></i> 프롬프트 분리 주입 커스터마이징 (Prompt Caching 보호)</h4>
                         <div class="dm-form-grid">
                             <label class="dm-field">
-                                <span>상단 정적 블록 위치 (상태 시트 + Pin)</span>
+                                <span>상단 정적 블록 위치 (세계관 수첩 + 앵커 + Pin)</span>
                                 <select id="dm_set_static_pos" class="text_pole">
                                     <option value="BEFORE_PROMPT">프롬프트 최상단 (BEFORE_PROMPT · 캐시 권장)</option>
                                     <option value="IN_PROMPT">메인 프롬프트 영역 (IN_PROMPT)</option>

@@ -1,7 +1,7 @@
 /**
  * DuckMemory 프롬프트 분리 주입기 (Prompt Caching 보호 아키텍처)
- * - 상단 정적 블록 (`DuckMemory_Static`): 현재 상태 시트 + Pin 고정 기억 → BEFORE_PROMPT / IN_PROMPT
- * - 하단 동적 블록 (`DuckMemory_Dynamic`): 매 턴 검색된 사건 기억 + 챕터 요약 → IN_CHAT (사용자 지정 Depth, 기본 3)
+ * - 상단 정적 블록 (`DuckMemory_Static`): `<world_lore_and_plots>` (영구 설정 변화 + 핵심 복선) + `<persona_anchors>` + 핵심 감정 + Pin 고정 기억 → BEFORE_PROMPT / IN_PROMPT
+ * - 하단 동적 블록 (`DuckMemory_Dynamic`): `<mentioned_npcs>` (조건부 동적 NPC, 미언급 시 0토큰) + 매 턴 검색된 사건 기억 + 챕터 요약 → IN_CHAT (사용자 지정 Depth, 기본 3)
  * - RAG 주입 디버거 스냅샷 기록
  */
 
@@ -94,7 +94,7 @@ export async function injectMemoriesBeforeGeneration(chat, contextSize, generati
         isPreview: generationType === 'preview',
     });
 
-    // 1. 저빈도 정적 블록(상태 시트 + Pin 기억) → 프롬프트 상단 주입 (Prompt Cache Hit 극대화)
+    // 1. 저빈도 정적 블록(세계관 수첩 영구변화·복선 + 말투 앵커 + 핵심 감정 + Pin 기억) → 프롬프트 상단 주입 (Prompt Cache Hit 극대화)
     const staticPos = resolveStaticPosition(settings.staticPromptPosition);
     const staticRole = resolveRole(settings.staticPromptRole);
     applyExtensionPrompt(
